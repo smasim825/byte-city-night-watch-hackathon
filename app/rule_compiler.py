@@ -167,7 +167,9 @@ def parse_outcome(text: str) -> dict[str, Any]:
     t = _unquoted(text).lower()
     found = {
         "APPROVE": re.search(r"\b(approve|approves|approved|approving)\b", t),
-        "HOLD": re.search(r"\b(hold|holds|holding|held)\b", t),
+        # Only the outcome form: "conditions hold" / "all of these hold" is a verb in the condition, not HOLD.
+        "HOLD": re.search(r"\bhold(?:s|ing)?\s+(?:it|this|them|that|the\s+\w+)\b|\bon hold\b|\bheld\b"
+                          r"|\bhold(?:s|ing)?\b[^.;:]*\banalysts?\b", t),
         "DECLINE": re.search(r"\b(decline|declines|declined|declining)\b", t),
     }
     decisions = [d for d, m in found.items() if m]
@@ -178,7 +180,8 @@ def parse_outcome(text: str) -> dict[str, Any]:
     stop_true = bool(re.search(r"further rules?", t))
     stop_false = bool(re.search(r"keep(s|ing)? checking|check(ing)? the rest", t))
     decision = decisions[0] if len(decisions) == 1 else None
-    freeze = bool(re.search(r"\bfr(ee|o)z", t))
+    t_free = re.sub(r"\b(?:do not|don't|dont|not|never|no|without)\s+(?:also\s+)?(?:freez\w*|froz\w*)", " ", t)
+    freeze = bool(re.search(r"\bfr(ee|o)z", t_free))
     return {
         "decision": decision,
         "reason": reasons[0] if len(reasons) == 1 else None,
@@ -285,6 +288,13 @@ def check_condition(text: str, cond: dict[str, Any]) -> list[str]:
                 str_values.append(x)
             elif _is_int(x):
                 int_values.append(x)
+
+    # A fact whose meaning the text never names was guessed (e.g. "percentage of what they could still spend"
+    # is not the monthly-average percentage, so it must read as missing).
+    low = _unquoted(text).lower()
+    if "txn.amount_pct_of_monthly_avg" in facts and "month" not in low:
+        problems.append("txn.amount_pct_of_monthly_avg is a percentage of the MONTHLY average outgoing amount, "
+                        "which the text does not mention; use undefined.<name> for any other percentage")
 
     quoted = quoted_strings(_norm_quotes(text))
     for q in quoted:
