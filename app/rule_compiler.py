@@ -239,7 +239,7 @@ class RuleCompiler:
         self._cache: dict[str, dict[str, Any]] = {}
         self._provider = os.getenv("LLM_PROVIDER", "gemini").strip().lower()
         self._gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
-        self._gemini_model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+        self._gemini_model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
         self._openai_key = os.getenv("OPENAI_API_KEY", "").strip()
         self._openai_model = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
         self._timeout = float(os.getenv("LLM_TIMEOUT_SECONDS", "5.0"))
@@ -306,16 +306,22 @@ class RuleCompiler:
 
         # 1. Try LLM first if configured (handles arbitrary phrasing cleanly)
         if self._provider == "gemini" and self._gemini_key:
-            result = await self._call_gemini(text)
-            validated = _validate_compiled_dict(result)
-            self._cache[text] = validated
-            return validated
+            try:
+                result = await self._call_gemini(text)
+                validated = _validate_compiled_dict(result)
+                self._cache[text] = validated
+                return validated
+            except Exception:
+                pass
 
         if self._provider == "openai" and self._openai_key:
-            result = await self._call_openai(text)
-            validated = _validate_compiled_dict(result)
-            self._cache[text] = validated
-            return validated
+            try:
+                result = await self._call_openai(text)
+                validated = _validate_compiled_dict(result)
+                self._cache[text] = validated
+                return validated
+            except Exception:
+                pass
 
         # 2. Offline deterministic fallback (no API key configured)
         det = _deterministic_compile_rule(text)
