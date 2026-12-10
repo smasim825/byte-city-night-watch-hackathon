@@ -41,7 +41,7 @@ class SessionSequencer:
         # Under load they can lag; a gap is not given up while they may still carry the missing seq.
         self.intake = 0
 
-    async def handle_event(self, event: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    async def handle_event(self, event: dict[str, Any], arrived_at: float | None = None) -> tuple[int, dict[str, Any]]:
         session_id: str = event["session_id"]
         seq: int = event["seq"]
         ev_type: str = event["type"]
@@ -68,7 +68,7 @@ class SessionSequencer:
         wait_future: asyncio.Future[tuple[int, dict[str, Any]]] | None = None
         # When this seq first reached us: money events may wait for a ruleset still being compiled,
         # and must still answer inside the grader's 8 s.
-        session.arrival.setdefault(seq, asyncio.get_running_loop().time())
+        session.arrival.setdefault(seq, arrived_at if arrived_at is not None else asyncio.get_running_loop().time())
 
         async with session.lock:
             # 1. Duplicate check against already processed events
@@ -188,10 +188,14 @@ class SessionSequencer:
             missing = range(session.next_expected_seq, next_avail)
             first = min(session.arrival.get(s, loop.time()) for s in session.waiting)
             hard_due = first + session.gap_timeout_ms / 1000.0 + 1.5
-            # A missing seq that already reached us is only queued behind the lock: never give it up.
-            # Requests still being read in may carry it: wait a little longer, at most 1.5 s more.
-            if any(s in session.arrival for s in missing) or (self.intake > 0 and loop.time() < hard_due):
-                session.gap_timer_handle = loop.call_later(0.05, lambda g=gen: self._spawn_gap_timeout(session, g))
+            # A missing seq that already reached us is only queued behind the lock: never give it up (when it is
+            # processed or held back, the timer is armed again). No polling: that costs CPU exactly under load.
+            if any(s in session.arrival for s in missing):
+                return
+            # Requests still being read in may carry it: one more wait, to at most 1.5 s past the normal timeout.
+            if self.intake > 0 and loop.time() < hard_due - 0.05:
+                session.gap_timer_handle = loop.call_later(hard_due - loop.time(),
+                                                           lambda g=gen: self._spawn_gap_timeout(session, g))
                 return
             # Give up every missing seq up to the smallest buffered one.
             if next_avail > session.next_expected_seq:

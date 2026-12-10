@@ -74,6 +74,7 @@ async def health() -> dict[str, str]:
 @app.post("/decide")
 async def decide(request: Request) -> JSONResponse:
     sequencer.intake += 1
+    request.state.arrived_at = asyncio.get_running_loop().time()  # money waits and gap timeouts count from here
     try:
         return await _decide(request)
     finally:
@@ -103,7 +104,7 @@ async def _decide(request: Request) -> JSONResponse:
     # 3. Ordered, idempotent, concurrency-safe execution.
     sequencer.intake -= 1  # it reaches its session now (arrival is recorded first thing in handle_event)
     request.state.entered = True
-    status_code, resp_body = await sequencer.handle_event(payload)
+    status_code, resp_body = await sequencer.handle_event(payload, arrived_at=request.state.arrived_at)
     return JSONResponse(status_code=status_code, content=resp_body)
 
 
