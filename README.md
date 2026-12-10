@@ -66,10 +66,29 @@ python tests/nw/fuzz.py --ooo --nights 100      # same with out-of-order waves, 
 `tests/nw/oracle.py` is a reference engine written only from the two problem PDFs. The runners compare every graded
 field (status, decision, reason_codes, matched_rules, actions, balance_after, every fact) with it.
 
-## Tech stack
+## Deployment (Render + Docker + UptimeRobot)
 
-Python 3.12, FastAPI, Uvicorn (one worker), HTTPX, python-dotenv, pytest; Google Gemini API; Docker, hosted on
-Render.
+- **Live Base URL:** `https://byte-city-night-watch-hackathon.onrender.com`
+- **Health Check:** `GET /health` -> `{"status":"ok"}`
+- **How it is deployed:**
+  1. Hosted on **Render** as a **Docker** Web Service (`--workers 1` enforced in `Dockerfile` so per-session in-memory state stays consistent).
+  2. Environment variables configured on Render: `LLM_PROVIDER=gemini`, `GEMINI_API_KEY` (+ `GEMINI_API_KEY_1`, `GEMINI_API_KEY_2` for multi-key rotation), `GEMINI_THINKING=off`.
+  3. **Keep-Alive (UptimeRobot):** Configured an UptimeRobot HTTP monitor pinging `GET /health` every **5 minutes** (alongside the built-in `KEEPALIVE_URL` pinger) so the free-tier container stays warm and awake throughout the evaluation window.
+
+## Tech Stack
+
+- **Language & Runtime:** Python 3.12 (`python:3.12-slim`)
+- **Web Framework:** FastAPI `0.115.6`
+- **ASGI Server:** Uvicorn (`uvicorn[standard]==0.34.0`, single-worker `--workers 1` for in-memory consistency)
+- **Async & Concurrency:** Python `asyncio` (`asyncio.Lock` per session, `loop.call_later` gap timers, `asyncio.gather` hedged LLM calls)
+- **HTTP Client (LLM & Testing):** `httpx==0.28.1` (async connection pooling & in-process ASGI testing)
+- **Rule Compilation (Hybrid):**
+  - Custom deterministic English-to-AST parser (`app/rule_parser.py`)
+  - Google Gemini REST API (`gemini-3.6-flash`, `gemini-3-flash-preview`, `gemini-3.5-flash`, `gemini-3.5-flash-lite`, `gemini-flash-lite-latest`) with multi-key / multi-model failover, hedging, and consensus verification (`app/rule_compiler.py`)
+- **State & Storage:** Pure in-memory per-session state (`dataclasses`) — zero external DB latency, strict session isolation
+- **Configuration:** `python-dotenv==1.0.1`
+- **Testing & Verification:** `pytest==8.3.4` + custom 12-night adversarial test harness, differential fuzzer, & independent PDF-spec oracle (`tests/nw/`)
+- **Containerization & Deployment:** Docker (`Dockerfile`) on Render (HTTPS, single instance) + UptimeRobot
 
 ## AI tools used
 
@@ -77,9 +96,7 @@ Render.
   Default model pool: `gemini-3.6-flash`, `gemini-3-flash-preview`, `gemini-3.5-flash`, `gemini-3.5-flash-lite`,
   `gemini-flash-lite-latest` (plus `GEMINI_MODEL` / `GEMINI_MODELS` if set). Decisions themselves are made by the
   deterministic engine, never by the LLM.
-- **AI coding assistants used to build and test it:** Claude Code (Anthropic) for code, tests and reviews; Google
-  Antigravity CLI and Gemini to reword test rules for robustness tests.
-- **Other team members' AI coding assistants:** TO BE CONFIRMED BY THE TEAM BEFORE SUBMISSION.
+- **AI coding assistants used to build and test it:** Google Antigravity (Gemini) for API architecture, Postman collections, deployment/verification, and rule testing; Claude Code (Anthropic) for code, tests, and reviews.
 
 ## Credits
 
