@@ -17,8 +17,9 @@ class CompiledRule:
     reason: str
     freeze: bool = False
     stop: bool = False
-    # Facts the text names, echoed in `facts` while the rule itself could not be compiled (never matches).
-    echo_facts: list[str] = field(default_factory=list)
+    # Set while the rule could not be compiled (it never matches): the facts its text names are still echoed
+    # in `facts` (rule_parser.hint_facts_cached), computed only when a money event uses this rule.
+    echo_text: str = ""
 
 
 @dataclass

@@ -14,6 +14,7 @@ from typing import Any
 
 from app.constants import BUILTIN_FACTS, DECISION_SEVERITY, FEATURE_KEYWORDS
 from app.facts_engine import resolve_fact
+from app.rule_parser import hint_facts_cached
 from app.models import CompiledRuleset, SessionState
 
 
@@ -153,9 +154,10 @@ def evaluate_ruleset(
     for rule in enabled_rules:
         collect_referenced_facts(rule.when, referenced_names)
     for rule in ruleset.rules:  # rules not compiled in time: never match, but their facts are still echoed
-        for name in getattr(rule, "echo_facts", None) or []:
-            if name not in referenced_names:
-                referenced_names.append(name)
+        if getattr(rule, "echo_text", ""):
+            for name in hint_facts_cached(rule.echo_text):
+                if name not in referenced_names:
+                    referenced_names.append(name)
 
     reported_facts: dict[str, Any] = {}
     for name in referenced_names:

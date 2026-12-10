@@ -27,7 +27,7 @@ import httpx
 
 from app.constants import BUILTIN_FACTS, FEATURE_KEYWORDS, VALID_DECISIONS, VALID_FRAUD_REASONS
 from app.models import CompiledRule, CompiledRuleset
-from app.rule_parser import RuleParseError, compile_english_rule, hint_facts
+from app.rule_parser import RuleParseError, compile_english_rule
 from app.schema import EVENT_KEYWORDS
 
 log = logging.getLogger("nightwatch.compiler")
@@ -271,18 +271,6 @@ def same_condition(a: Any, b: Any) -> bool:
 def _uncompiled(c: dict[str, Any] | None) -> bool:
     """No answer for this rule (still compiling, or every candidate refused): it never matches."""
     return c is None or (c.get("source") is None and c.get("when") == NEVER)
-
-
-_HINTS: dict[str, list[str]] = {}
-
-
-def _hints(text: str) -> list[str]:
-    """Facts a not-yet-compiled rule names (cached per text); see rule_parser.hint_facts."""
-    if not isinstance(text, str):
-        return []
-    if text not in _HINTS:
-        _HINTS[text] = hint_facts(text)
-    return list(_HINTS[text])
 
 
 def check_condition(text: str, cond: dict[str, Any]) -> list[str]:
@@ -821,7 +809,7 @@ class RuleCompiler:
                 when=c["when"] if c else NEVER, decision=c["then"]["decision"] if c else "APPROVE",
                 reason=c["then"]["reason"] if c else "NONE", freeze=bool(c["then"]["freeze"]) if c else False,
                 stop=bool(c["stop"]) if c else False,
-                echo_facts=_hints(r.get("text", "")) if enabled and _uncompiled(c) else []))
+                echo_text=str(r.get("text", "")) if enabled and _uncompiled(c) else ""))
         return CompiledRuleset(version=str(raw.get("version", "")),
                                default_decision=default.get("decision", "APPROVE"),
                                default_reason=default.get("reason", "NONE"), rules=rules)

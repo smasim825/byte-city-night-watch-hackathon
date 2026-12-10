@@ -9,6 +9,7 @@ or on an LLM round-trip inside the 8 second limit.
 
 from __future__ import annotations
 
+import functools
 import re
 import unicodedata
 from typing import Any
@@ -1100,3 +1101,9 @@ def hint_facts(text: str) -> list[str]:
     except Exception:
         return found
     return found
+
+
+@functools.lru_cache(maxsize=4096)
+def hint_facts_cached(text: str) -> tuple[str, ...]:
+    """hint_facts, computed once per rule text."""
+    return tuple(hint_facts(text))
