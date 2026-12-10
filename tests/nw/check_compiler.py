@@ -222,8 +222,8 @@ async def main():
     load_dotenv(ROOT / ".env")
     show = "--show" in sys.argv
     corpus = N.rule_corpus() + EXTRA
-    if "--hard" in sys.argv:  # only the second-wave trap rules (tests/nw/hard_nights.py)
-        from hard_nights import hard_nights
+    if "--hard" in sys.argv:  # only the second-wave trap rules (tests/nw/test_night_2.py)
+        from test_night_2 import hard_nights
         seen = {}
         for n in hard_nights():
             for rs in n.truth.values():

@@ -1,4 +1,4 @@
-"""Hard, judge-style test nights (second wave), one or more per scoring dimension.
+"""Test Night 2: hard, judge-style test nights (second wave), one or more per scoring dimension.
 
 Same format as nights.py: every rule carries its spoken English text AND its ground-truth compiled form, and the
 expected answers come from the independent oracle (oracle.py). These nights go after the traps the PDFs set on
