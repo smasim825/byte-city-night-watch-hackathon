@@ -144,3 +144,28 @@ async def debug_compile(request: Request) -> JSONResponse:
                      "candidates": compiler.trace.get(t, [])} for t in texts],
         "stats": compiler.llm.stats,
     })
+
+
+@app.post("/debug/config")
+async def debug_config(request: Request) -> JSONResponse:
+    """Change the LLM setup at run time (until the next restart): {"models": [...], "thinking": "off|low|default",
+    "timeout": 9, "max_rounds": 3, "clear_cache": true}."""
+    if not _authorized(request):
+        return JSONResponse(status_code=404, content={"detail": "Not Found"})
+    body = await request.json()
+    llm = compiler.llm
+    if isinstance(body.get("models"), list) and body["models"]:
+        llm.models = [str(m) for m in body["models"]]
+        llm.dead_models.clear()
+    if body.get("thinking") in ("off", "low", "default"):
+        llm.thinking = body["thinking"]
+    if isinstance(body.get("timeout"), (int, float)):
+        llm.call_timeout = float(body["timeout"])
+    if isinstance(body.get("max_rounds"), int):
+        compiler.max_llm_rounds = body["max_rounds"]
+    if body.get("clear_cache"):
+        compiler._cache.clear()
+    if body.get("reset_stats"):
+        llm.stats.clear()
+    return JSONResponse({"models": llm.models, "thinking": llm.thinking, "timeout": llm.call_timeout,
+                         "max_rounds": compiler.max_llm_rounds})
