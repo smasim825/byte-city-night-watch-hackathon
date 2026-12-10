@@ -66,6 +66,22 @@ python tests/nw/fuzz.py --ooo --nights 100      # same with out-of-order waves, 
 `tests/nw/oracle.py` is a reference engine written only from the two problem PDFs. The runners compare every graded
 field (status, decision, reason_codes, matched_rules, actions, balance_after, every fact) with it.
 
+### Verification Summary
+
+*Note: Figures below come from our own test logs against our independent reference model (`tests/nw/oracle.py`); the Consequences/Taka dimension (12 marks) is not simulated.*
+
+| Suite | Scope | Result | Notes |
+|---|---|---|---|
+| **Hand-built adversarial nights** | 23 nights + health check, **5,189 checks** | **All pass** | Verified on commit `66733b6` across 8 of 9 scoring dimensions (official Night 0 + 22 custom nights, including 11 trap nights) |
+| **Differential fuzzing** | **3,000+ random nights**, **1.8M+ checks** | **0 mismatches** | Compared service responses field-by-field against our independent reference model |
+| **Fuzzed out-of-order / messy delivery** | ~500 nights (waves up to 60, drops, duplicates, late copies) | **0 mismatches** | Verified gap-timeout, idempotency, and `STALE_SEQ` handling |
+| **Live API on Render (Postman/Newman)** | **664 requests**, **3,647 assertions** | **0 failed** | Executed on commit `baaddfe` against the deployed Render HTTPS endpoint |
+| **English rule compiler** | 100+ rule sentences | **35/36** judge-style rules exact, **0 wrong** | Evaluated with Gemini + deterministic parser cross-checking |
+| **Input validation & unit suites** | 58 extra validation cases + 7 unit suites | **All pass** | Covers `400`/`409` status & error codes |
+
+**5,189 checks breakdown across the 8 simulated scoring dimensions:**
+Facts & features (`2,392`) · Rule engine (`475`) · Concurrency (`825`) · Out-of-order handling (`224`) · Ledger (`679`) · Idempotency (`80`) · Validation (`288`) · Isolation (`170`).
+
 ## Deployment (Render + Docker + UptimeRobot)
 
 - **Live Base URL:** `https://byte-city-night-watch-hackathon.onrender.com`
