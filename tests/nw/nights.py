@@ -21,6 +21,10 @@ _ABSENT = object()
 OUT4 = "(transfers, MFS cash-outs, card payments or bill payments)"
 
 
+def N_ts_before(t):
+    return (datetime.fromisoformat(t) - timedelta(seconds=5)).isoformat()
+
+
 def ts(m, s=0):
     return (T0 + timedelta(minutes=m, seconds=s)).isoformat()
 
@@ -756,6 +760,8 @@ def validation():
     add("INTERNAL to an X- account", internal, "UNKNOWN_ACCOUNT")
 
     # The PDFs do not settle these; reported but not counted.
+    add("received_at earlier than ts", mut("received_at", N_ts_before(base["ts"])), "INVALID_FIELD", soft=True)
+    add("account of another customer", mut("account_id", "A-2"), "INVALID_FIELD", soft=True)
     add("seq 0", mut("seq", 0), "INVALID_FIELD", soft=True)
     add("amount 100.0", mut("amount", 100.0), "INVALID_FIELD", soft=True)
     add("type as number", mut("type", 5), "UNKNOWN_TYPE", soft=True)

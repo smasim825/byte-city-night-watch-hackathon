@@ -161,6 +161,8 @@ async def debug_config(request: Request) -> JSONResponse:
         llm.thinking = body["thinking"]
     if isinstance(body.get("timeout"), (int, float)):
         llm.call_timeout = float(body["timeout"])
+    if isinstance(body.get("hedge"), (int, float)):
+        llm.hedge_after = float(body["hedge"])
     if isinstance(body.get("max_rounds"), int):
         compiler.max_llm_rounds = body["max_rounds"]
     if body.get("clear_cache"):
@@ -168,4 +170,5 @@ async def debug_config(request: Request) -> JSONResponse:
     if body.get("reset_stats"):
         llm.stats.clear()
     return JSONResponse({"models": llm.models, "thinking": llm.thinking, "timeout": llm.call_timeout,
+                         "hedge": llm.hedge_after,
                          "max_rounds": compiler.max_llm_rounds})

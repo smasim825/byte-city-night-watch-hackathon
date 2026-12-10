@@ -338,13 +338,16 @@ class GeminiPool:
         extra = [os.getenv(f"GEMINI_API_KEY_{i}", "") for i in range(1, 10)]
         self.keys = _split_keys(os.getenv("GEMINI_API_KEYS", ""), os.getenv("GEMINI_API_KEY", ""),
                                 os.getenv("GOOGLE_API_KEY", ""), *extra)
+        # Measured on the team key 2026-12-10 19:50: these four answered 6/6 tricky rules exactly in 3-7 s.
+        # gemini-3.7/3.8-flash, flash-latest and 3.1-flash-lite were rate-limited or overloaded; 2.5-* gave 404.
         models = _split_keys(os.getenv("GEMINI_MODELS", ""))
         if not models:
-            models = _split_keys(os.getenv("GEMINI_MODEL", ""), "gemini-2.5-flash", "gemini-3.5-flash-lite",
-                                 "gemini-2.5-flash-lite")
+            models = _split_keys("gemini-3.6-flash", "gemini-3-flash-preview", "gemini-3.5-flash",
+                                 "gemini-3.5-flash-lite", os.getenv("GEMINI_MODEL", ""))
         self.models = models
         self.thinking = os.getenv("GEMINI_THINKING", "low").strip().lower()  # off | low | default
-        self.call_timeout = float(os.getenv("LLM_TIMEOUT_SECONDS", "9"))
+        self.call_timeout = float(os.getenv("LLM_TIMEOUT_SECONDS", "12"))
+        self.hedge_after = float(os.getenv("LLM_HEDGE_SECONDS", "5"))
         self.cool_until: dict[tuple[int, str], float] = {}
         self.dead_models: set[str] = set()
         self.dead_keys: set[int] = set()
@@ -368,12 +371,12 @@ class GeminiPool:
             self._client = httpx.AsyncClient(timeout=self.call_timeout, limits=httpx.Limits(max_connections=50))
         return self._client
 
-    def _pick(self, model: str) -> int | None:
+    def _pick(self, model: str, busy: set[tuple[int, str]] | None = None) -> int | None:
         now = time.monotonic()
         n = len(self.keys)
         for j in range(n):
             ki = (self._rr + j) % n
-            if ki in self.dead_keys or self.cool_until.get((ki, model), 0) > now:
+            if ki in self.dead_keys or self.cool_until.get((ki, model), 0) > now or (ki, model) in (busy or ()):
                 continue
             self._rr = (ki + 1) % n
             return ki
@@ -395,40 +398,59 @@ class GeminiPool:
     async def generate(self, system: str, user: str, *, prefer_model: str | None = None,
                        avoid_model: str | None = None, deadline: float | None = None,
                        thinking: str | None = None) -> tuple[str, str]:
-        """Return (text, model). Tries models in order (preferred first), every key per model, until deadline."""
+        """Return (text, model). Models in order (preferred first), every key per model, until the deadline.
+        Hedged: if an answer is slow, a second request starts on the next (key, model); the first answer wins."""
         if not self.keys:
             raise LLMUnavailable("no Gemini API key configured")
         deadline = deadline or (time.monotonic() + 30)
         last_err = "no model available"
-        while time.monotonic() < deadline - 0.3:
-            order = self.model_order()
-            if not order:
-                break
-            if prefer_model in order:
-                order = [prefer_model] + [m for m in order if m != prefer_model]
-            if avoid_model in order and len(order) > 1:
-                order = [m for m in order if m != avoid_model] + [avoid_model]
-            tried = False
-            for model in order:
-                ki = self._pick(model)
-                if ki is None:
+        pending: dict[asyncio.Task[str], tuple[int, str]] = {}
+        next_hedge = 0.0
+        try:
+            while time.monotonic() < deadline - 0.3:
+                now = time.monotonic()
+                if len(pending) < 2 and now >= next_hedge:
+                    order = self.model_order()
+                    if prefer_model in order:
+                        order = [prefer_model] + [m for m in order if m != prefer_model]
+                    if avoid_model in order and len(order) > 1:
+                        order = [m for m in order if m != avoid_model] + [avoid_model]
+                    busy = set(pending.values())
+                    flying = {m for _, m in busy}
+                    order = [m for m in order if m not in flying] + [m for m in order if m in flying]
+                    next_hedge = now + 0.5  # nothing free to start: look again shortly
+                    for model in order:
+                        ki = self._pick(model, busy)
+                        if ki is None:
+                            continue
+                        remaining = deadline - now
+                        if remaining < 0.5:
+                            break
+                        task = asyncio.ensure_future(
+                            self._call(ki, model, system, user, min(self.call_timeout, remaining), thinking))
+                        pending[task] = (ki, model)
+                        next_hedge = now + self.hedge_after
+                        break
+                if not pending:
+                    if not self.model_order() or len(self.dead_keys) >= len(self.keys):
+                        break
+                    soonest = min(self.cool_until.values(), default=now + 1)
+                    await asyncio.sleep(max(0.2, min(soonest - now, deadline - now - 0.3, 3)))
                     continue
-                tried = True
-                remaining = deadline - time.monotonic()
-                if remaining < 0.5:
-                    break
-                try:
-                    text = await self._call(ki, model, system, user, min(self.call_timeout, remaining), thinking)
-                    self._stat(f"ok:{model}")
-                    return text, model
-                except _Retry as exc:
+                wait_for = max(0.05, min(deadline - time.monotonic(),
+                                         next_hedge - time.monotonic() if len(pending) < 2 else 60))
+                done, _ = await asyncio.wait(list(pending), timeout=wait_for, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    ki, model = pending.pop(task)
+                    exc = task.exception()
+                    if exc is None:
+                        self._stat(f"ok:{model}")
+                        return task.result(), model
                     last_err = str(exc)
-                    break  # re-evaluate the order: the failure may have changed which keys/models are usable
-            if not tried:
-                if len(self.dead_keys) >= len(self.keys):
-                    break
-                soonest = min(self.cool_until.values(), default=time.monotonic() + 1)
-                await asyncio.sleep(max(0.2, min(soonest - time.monotonic(), deadline - time.monotonic() - 0.3, 3)))
+                    next_hedge = 0.0  # a failure: try the next (key, model) right away
+        finally:
+            for task in pending:
+                task.cancel()
         raise LLMUnavailable(last_err)
 
     async def _call(self, ki: int, model: str, system: str, user: str, timeout: float,
@@ -663,8 +685,10 @@ class RuleCompiler:
                 if agreed(t):
                     continue
                 llm_ok = [c for c in cands[t] if c.ok and c.source.startswith("llm")]
-                # Only one usable model: a second answer from it would not be independent.
-                if llm_ok and not cands[t][0].ok and len(self.llm.model_order()) < 2:
+                # The parser could not give a checked answer: the checked LLM answer is used at once (a second
+                # model would cost a few seconds the first money event may not have). Only a disagreement between
+                # two checked answers (parser vs LLM) goes to another round, on another model, as a tie-break.
+                if llm_ok and not cands[t][0].ok:
                     decided[t] = self._compiled(t, llm_ok[0], "llm-only")
         for t in texts:
             if t in decided or agreed(t):
