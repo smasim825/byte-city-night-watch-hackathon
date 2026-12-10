@@ -109,7 +109,7 @@ async def debug_stats(request: Request) -> JSONResponse:
         return JSONResponse(status_code=404, content={"detail": "Not Found"})
     llm = compiler.llm
     return JSONResponse({
-        "keys": len(llm.keys), "models": llm.models, "dead_models": sorted(llm.dead_models),
+        "commit": os.getenv("RENDER_GIT_COMMIT", "")[:7], "keys": len(llm.keys), "models": llm.models, "dead_models": sorted(llm.dead_models),
         "dead_keys": sorted(llm.dead_keys), "no_thinking": sorted(llm.no_thinking), "stats": llm.stats,
         "cached_rules": len(compiler._cache), "sessions": len(sequencer.sessions),
     })

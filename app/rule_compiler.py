@@ -346,7 +346,8 @@ class GeminiPool:
                                  "gemini-3.5-flash-lite", os.getenv("GEMINI_MODEL", ""))
         self.models = models
         self.thinking = os.getenv("GEMINI_THINKING", "low").strip().lower()  # off | low | default
-        self.call_timeout = float(os.getenv("LLM_TIMEOUT_SECONDS", "12"))
+        # Own variable name: Render still has LLM_TIMEOUT_SECONDS=5 from the old compiler, which cut calls short.
+        self.call_timeout = float(os.getenv("GEMINI_CALL_TIMEOUT", "12"))
         self.hedge_after = float(os.getenv("LLM_HEDGE_SECONDS", "5"))
         self.cool_until: dict[tuple[int, str], float] = {}
         self.dead_models: set[str] = set()
