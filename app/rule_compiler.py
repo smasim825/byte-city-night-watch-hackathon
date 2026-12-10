@@ -357,6 +357,7 @@ class GeminiPool:
         self._client: httpx.AsyncClient | None = None
         self.stats: dict[str, int] = {}
         self.inflight: dict[str, int] = {}
+        self.last_error: dict[str, dict[str, Any]] = {}
 
     def _stat(self, name: str) -> None:
         self.stats[name] = self.stats.get(name, 0) + 1
@@ -496,6 +497,9 @@ class GeminiPool:
             return text
         msg = resp.text[:400].replace("\n", " ")
         self._stat(f"http{resp.status_code}:{model}")
+        quota = re.findall(r'"quotaId"\s*:\s*"([^"]+)"', resp.text)
+        self.last_error[f"key{ki}:{model}"] = {"status": resp.status_code, "quota": quota[:3],
+                                               "at": time.strftime("%H:%M:%S"), "msg": msg[:160]}
         log.warning("gemini %s key#%d HTTP %d %s", model, ki, resp.status_code, msg[:300])
         if resp.status_code == 429:
             m = re.search(r'"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"', resp.text)
