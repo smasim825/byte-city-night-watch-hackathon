@@ -1,4 +1,4 @@
-"""FastAPI entrypoint: GET /health and POST /decide (plus token-protected /debug/* for the team's own tests)."""
+"""FastAPI entrypoint: GET /health and POST /decide (plus token-protected, read-only /debug/stats and /debug/models)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ import hashlib
 import json
 import logging
 import os
-import time
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -19,7 +18,7 @@ from fastapi import FastAPI, Request  # noqa: E402
 from fastapi.responses import JSONResponse  # noqa: E402
 
 from app.bank_engine import BankEngine  # noqa: E402
-from app.rule_compiler import RuleCompiler, canon_condition  # noqa: E402
+from app.rule_compiler import RuleCompiler  # noqa: E402
 from app.sequencer import SessionSequencer  # noqa: E402
 from app.validator import validate_event  # noqa: E402
 
@@ -134,54 +133,3 @@ async def debug_models(request: Request) -> JSONResponse:
         return JSONResponse({"models": await compiler.llm.list_models()})
     except Exception as exc:  # noqa: BLE001
         return JSONResponse({"error": type(exc).__name__})
-
-
-@app.post("/debug/compile")
-async def debug_compile(request: Request) -> JSONResponse:
-    """Body: {"texts": [...], "fresh": true}. Returns what each text compiled to, how, and every candidate."""
-    if not _authorized(request):
-        return JSONResponse(status_code=404, content={"detail": "Not Found"})
-    body = await request.json()
-    texts = [t for t in body.get("texts", []) if isinstance(t, str)]
-    if body.get("fresh"):
-        for t in texts:
-            compiler._cache.pop(t, None)
-    t0 = time.monotonic()
-    done = await compiler.compile_texts(texts)
-    return JSONResponse({
-        "seconds": round(time.monotonic() - t0, 2),
-        "results": [{"text": t, "how": done[t].get("how"), "source": done[t].get("source"),
-                     "when": canon_condition(done[t]["when"]), "then": done[t]["then"], "stop": done[t]["stop"],
-                     "candidates": compiler.trace.get(t, [])} for t in texts],
-        "stats": compiler.llm.stats,
-    })
-
-
-@app.post("/debug/config")
-async def debug_config(request: Request) -> JSONResponse:
-    """Change the LLM setup at run time (until the next restart): {"models": [...], "thinking": "off|low|default",
-    "timeout": 9, "max_rounds": 3, "clear_cache": true}."""
-    if not _authorized(request):
-        return JSONResponse(status_code=404, content={"detail": "Not Found"})
-    body = await request.json()
-    llm = compiler.llm
-    if isinstance(body.get("models"), list) and body["models"]:
-        llm.models = [str(m) for m in body["models"]]
-        llm.dead_models.clear()
-    if body.get("thinking") in ("off", "low", "default"):
-        llm.thinking = body["thinking"]
-    if isinstance(body.get("timeout"), (int, float)):
-        llm.call_timeout = float(body["timeout"])
-    if isinstance(body.get("hedge"), (int, float)):
-        llm.hedge_after = float(body["hedge"])
-    if isinstance(body.get("batch"), int):
-        compiler.batch_size = body["batch"]
-    if isinstance(body.get("max_rounds"), int):
-        compiler.max_llm_rounds = body["max_rounds"]
-    if body.get("clear_cache"):
-        compiler._cache.clear()
-    if body.get("reset_stats"):
-        llm.stats.clear()
-    return JSONResponse({"models": llm.models, "thinking": llm.thinking, "timeout": llm.call_timeout,
-                         "hedge": llm.hedge_after,
-                         "max_rounds": compiler.max_llm_rounds, "batch": compiler.batch_size})
