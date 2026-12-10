@@ -22,7 +22,8 @@ from app.rule_evaluator import evaluate_ruleset
 log = logging.getLogger("nightwatch.engine")
 
 # How long a money event may wait for its ruleset to finish compiling, from when it reached us (grader limit 8 s).
-MONEY_WAIT_SECONDS = float(os.getenv("MONEY_WAIT_SECONDS", "6.8"))
+# Measured 2026-12-10: network + queueing added up to ~2 s on top of this wait on Render, so keep a wide margin.
+MONEY_WAIT_SECONDS = float(os.getenv("MONEY_WAIT_SECONDS", "5.0"))
 
 
 class RulesSlot:
@@ -30,6 +31,7 @@ class RulesSlot:
 
     def __init__(self, raw: dict[str, Any], compiler: RuleCompiler) -> None:
         self.raw = raw
+        self.compiler = compiler
         self.provisional: CompiledRuleset = compiler.provisional_ruleset(raw)
         self.final: CompiledRuleset | None = None
         self.task = asyncio.ensure_future(self._run(compiler))
@@ -52,7 +54,8 @@ class RulesSlot:
             except asyncio.TimeoutError:
                 pass
         log.warning("ruleset %s not compiled in time; using the provisional rules", self.raw.get("version"))
-        return self.provisional
+        # Rebuilt now: rules whose own answer already came back are used, the rest fall back to the parser.
+        return self.compiler.provisional_ruleset(self.raw)
 
 
 def _dhaka_hour_key(ts: str) -> str:

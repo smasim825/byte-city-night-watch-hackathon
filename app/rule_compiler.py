@@ -355,6 +355,7 @@ class GeminiPool:
         self._rr = 0
         self._client: httpx.AsyncClient | None = None
         self.stats: dict[str, int] = {}
+        self.inflight: dict[str, int] = {}
 
     def _stat(self, name: str) -> None:
         self.stats[name] = self.stats.get(name, 0) + 1
@@ -415,6 +416,9 @@ class GeminiPool:
                         order = [prefer_model] + [m for m in order if m != prefer_model]
                     if avoid_model in order and len(order) > 1:
                         order = [m for m in order if m != avoid_model] + [avoid_model]
+                    # Spread load: each model has its own rate limit, so the least busy model goes first
+                    # (stable sort: equally busy models keep their rank).
+                    order.sort(key=lambda m: self.inflight.get(m, 0))
                     busy = set(pending.values())
                     flying = {m for _, m in busy}
                     order = [m for m in order if m not in flying] + [m for m in order if m in flying]
@@ -428,6 +432,9 @@ class GeminiPool:
                             break
                         task = asyncio.ensure_future(
                             self._call(ki, model, system, user, min(self.call_timeout, remaining), thinking))
+                        self.inflight[model] = self.inflight.get(model, 0) + 1
+                        task.add_done_callback(
+                            lambda _t, m=model: self.inflight.__setitem__(m, max(0, self.inflight.get(m, 1) - 1)))
                         pending[task] = (ki, model)
                         next_hedge = now + self.hedge_after
                         break
@@ -555,10 +562,11 @@ class RuleCompiler:
         self.llm = GeminiPool()
         self.max_llm_rounds = int(os.getenv("LLM_MAX_ROUNDS", "3"))
         self.compile_budget = float(os.getenv("COMPILE_BUDGET_SECONDS", "40"))
-        self.batch_size = int(os.getenv("LLM_BATCH", "2"))
+        self.batch_size = int(os.getenv("LLM_BATCH", "3"))
         self._cache: dict[str, dict[str, Any]] = {}
         self._inflight: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._det_cache: dict[str, Candidate] = {}
+        self._partial: dict[str, dict[str, Any]] = {}  # best checked answer so far, while still compiling
         self.trace: dict[str, list[dict[str, Any]]] = {}
 
     # ---- deterministic -----------------------------------------------------
@@ -662,6 +670,21 @@ class RuleCompiler:
                         return True
             return False
 
+        def settle(t: str) -> None:
+            """After new candidates for t: decide it when possible, else keep the best answer so far."""
+            if t in decided or agreed(t):
+                self._partial[t] = decided[t]
+                return
+            llm_ok = [c for c in cands[t] if c.ok and c.source.startswith("llm")]
+            # The parser could not give a checked answer: the checked LLM answer is used at once (a second
+            # model would cost seconds the first money event may not have). Only a disagreement between
+            # two checked answers (parser vs LLM) goes to another round, on another model, as a tie-break.
+            if llm_ok and not cands[t][0].ok:
+                decided[t] = self._compiled(t, llm_ok[0], "llm-only")
+                self._partial[t] = decided[t]
+            elif llm_ok:
+                self._partial[t] = self._compiled(t, llm_ok[0], "partial")
+
         models_used: list[str] = []
         rounds = 0
         while rounds < self.max_llm_rounds and self.llm.available and time.monotonic() < deadline - 1:
@@ -674,33 +697,25 @@ class RuleCompiler:
             # Small chunks in parallel: a long answer is slow, several short ones come back together.
             size = max(1, self.batch_size)
             chunks = [need[i:i + size] for i in range(0, len(need), size)]
-            results = await asyncio.gather(*[
-                self._llm_round(chunk, deadline, avoid=avoid,
-                                feedback=feedback if any(feedback.get(t) for t in chunk) else None)
-                for chunk in chunks], return_exceptions=True)
-            rounds += 1
-            answered = False
-            for res in results:
-                if isinstance(res, BaseException):
-                    log.warning("LLM round failed: %s", str(res)[:200])
-                    continue
-                got, model = res
-                answered = True
+            async def run_chunk(chunk: list[str], avoid: str | None = avoid) -> bool:
+                got, model = await self._llm_round(
+                    chunk, deadline, avoid=avoid,
+                    feedback=feedback if any(feedback.get(t) for t in chunk) else None)
                 if model and model not in models_used:
                     models_used.append(model)
                 for t, c in got.items():
                     cands[t].append(c)
-            if not answered:
+                for t in chunk:
+                    settle(t)  # each chunk is usable as soon as it returns
+                return True
+
+            results = await asyncio.gather(*[run_chunk(chunk) for chunk in chunks], return_exceptions=True)
+            rounds += 1
+            for res in results:
+                if isinstance(res, BaseException):
+                    log.warning("LLM round failed: %s", str(res)[:200])
+            if not any(res is True for res in results):
                 break
-            for t in need:
-                if agreed(t):
-                    continue
-                llm_ok = [c for c in cands[t] if c.ok and c.source.startswith("llm")]
-                # The parser could not give a checked answer: the checked LLM answer is used at once (a second
-                # model would cost a few seconds the first money event may not have). Only a disagreement between
-                # two checked answers (parser vs LLM) goes to another round, on another model, as a tie-break.
-                if llm_ok and not cands[t][0].ok:
-                    decided[t] = self._compiled(t, llm_ok[0], "llm-only")
         for t in texts:
             if t in decided or agreed(t):
                 continue
@@ -744,6 +759,7 @@ class RuleCompiler:
                     d = self.deterministic(t)
                     done[t] = self._compiled(t, d if d.ok else None, "failed")
             for t in mine:
+                self._partial.pop(t, None)
                 if done[t]["how"] != "failed":
                     self._cache[t] = done[t]
                 fut = self._inflight.pop(t)
@@ -777,12 +793,15 @@ class RuleCompiler:
         return self._build(raw_ruleset, compiled)
 
     def provisional_ruleset(self, raw_ruleset: dict[str, Any]) -> CompiledRuleset:
-        """Instant: cached results, else the deterministic parser when it passes every check, else never-match."""
+        """Instant: finished results, else the best checked answer so far, else the checked deterministic parser,
+        else never-match."""
         compiled: dict[str, dict[str, Any]] = {}
         for r in raw_ruleset.get("rules") or []:
             t = r.get("text", "")
             if t in self._cache:
                 compiled[t] = self._cache[t]
+            elif t in self._partial:
+                compiled[t] = self._partial[t]
             else:
                 d = self.deterministic(t)
                 compiled[t] = self._compiled(t, d if d.ok else None, "provisional")
