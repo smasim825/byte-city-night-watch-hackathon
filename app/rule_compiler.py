@@ -555,6 +555,7 @@ class RuleCompiler:
         self.llm = GeminiPool()
         self.max_llm_rounds = int(os.getenv("LLM_MAX_ROUNDS", "3"))
         self.compile_budget = float(os.getenv("COMPILE_BUDGET_SECONDS", "40"))
+        self.batch_size = int(os.getenv("LLM_BATCH", "2"))
         self._cache: dict[str, dict[str, Any]] = {}
         self._inflight: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._det_cache: dict[str, Candidate] = {}
@@ -670,17 +671,27 @@ class RuleCompiler:
             feedback = {t: next((c.problems for c in reversed(cands[t]) if c.source.startswith("llm")
                                  and c.problems), []) for t in need}
             avoid = models_used[-1] if models_used else None
-            try:
-                got, model = await self._llm_round(need, deadline, avoid=avoid,
-                                                   feedback=feedback if any(feedback.values()) else None)
-            except LLMUnavailable as exc:
-                log.warning("LLM unavailable for %d rule(s): %s", len(need), exc)
-                break
+            # Small chunks in parallel: a long answer is slow, several short ones come back together.
+            size = max(1, self.batch_size)
+            chunks = [need[i:i + size] for i in range(0, len(need), size)]
+            results = await asyncio.gather(*[
+                self._llm_round(chunk, deadline, avoid=avoid,
+                                feedback=feedback if any(feedback.get(t) for t in chunk) else None)
+                for chunk in chunks], return_exceptions=True)
             rounds += 1
-            if model:
-                models_used.append(model)
-            for t, c in got.items():
-                cands[t].append(c)
+            answered = False
+            for res in results:
+                if isinstance(res, BaseException):
+                    log.warning("LLM round failed: %s", str(res)[:200])
+                    continue
+                got, model = res
+                answered = True
+                if model and model not in models_used:
+                    models_used.append(model)
+                for t, c in got.items():
+                    cands[t].append(c)
+            if not answered:
+                break
             for t in need:
                 if agreed(t):
                     continue
