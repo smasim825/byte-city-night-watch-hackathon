@@ -524,6 +524,8 @@ class _Parser:
         return int(m.group(1)) if m else None
 
     def _includes_current(self, low: str) -> bool:
+        # "not counting this one" contains "counting this": drop the negated phrase first.
+        low = re.sub(r"\bnot (?:counting|including) this", " ", low)
         return bool(
             re.search(
                 r"including this|counting this|this (?:event|one|payment) also counts|"
@@ -931,7 +933,7 @@ class _Parser:
             (r"\bgeo\b|\bcity\b|\bplace\b", "event.geo"),
             (r"\bdevice\b", "event.device_id"),
             (r"merchant country|merchant's country", "event.merchant.country"),
-            (r"merchant category", "event.merchant.category"),
+            (r"merchant category|merchant'?s category|what the merchant sells", "event.merchant.category"),
             (r"merchant", "event.merchant.id"),
             (r"entry mode", "event.entry_mode"),
             (r"biller", "event.biller_category"),
