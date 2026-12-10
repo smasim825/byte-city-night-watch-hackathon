@@ -148,7 +148,11 @@ class SessionSequencer:
             session.gap_generation += 1
             gen = session.gap_generation
             loop = asyncio.get_running_loop()
-            delay_s = session.gap_timeout_ms / 1000.0
+            # Counted from when the oldest held-back event reached us, not from now: the session lock may have
+            # been busy (a money event waiting for its ruleset), and every answer must still come inside 8 s.
+            now = loop.time()
+            first = min(session.arrival.get(s, now) for s in session.waiting)
+            delay_s = max(0.0, first + session.gap_timeout_ms / 1000.0 - now)
             session.gap_timer_handle = loop.call_later(
                 delay_s,
                 lambda g=gen: self._spawn_gap_timeout(session, g),
