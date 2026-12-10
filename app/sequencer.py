@@ -1,0 +1,151 @@
+"""Part 3: Per-Session Sequencer, Out-of-Order Buffer, Gap Timeout & Idempotency.
+
+Handles:
+- Strict seq ordering (1..N) per session_id
+- Rush-hour concurrency (up to ~30 simultaneous requests serialized cleanly per session)
+- Duplicate deliveries (exact cached response) & PAYLOAD_MISMATCH (409)
+- Dropped events via gap_timeout_ms (1500ms) & STALE_SEQ (409)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import Any, Awaitable, Callable
+
+from app.models import ProcessedRecord, SessionState, WaitingEvent
+
+EventProcessor = Callable[[SessionState, dict[str, Any]], Awaitable[tuple[int, dict[str, Any]]]]
+
+
+def canonicalize_payload(event: dict[str, Any]) -> str:
+    """Deterministic canonical JSON representation for payload equality checks."""
+    return json.dumps(event, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+class SessionSequencer:
+    """Manages isolated sessions and enforces ordered, idempotent event processing."""
+
+    def __init__(self, processor: EventProcessor) -> None:
+        self.sessions: dict[str, SessionState] = {}
+        self._processor = processor
+
+    async def handle_event(self, event: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        session_id: str = event["session_id"]
+        seq: int = event["seq"]
+        ev_type: str = event["type"]
+        payload_canon = canonicalize_payload(event)
+
+        # Create session on first SESSION_START
+        if ev_type == "SESSION_START" and session_id not in self.sessions:
+            cfg = event["config"]
+            session = SessionState(
+                session_id=session_id,
+                night_start=cfg["night_start"],
+                night_end=cfg["night_end"],
+                hold_capacity_per_hour=cfg["hold_capacity_per_hour"],
+                gap_timeout_ms=cfg["gap_timeout_ms"],
+                accounts={acc["account_id"]: acc["balance"] for acc in cfg["accounts"]},
+                account_owner={acc["account_id"]: acc["customer_id"] for acc in cfg["accounts"]},
+            )
+            self.sessions[session_id] = session
+
+        session = self.sessions[session_id]
+        wait_future: asyncio.Future[tuple[int, dict[str, Any]]] | None = None
+
+        async with session.lock:
+            # 1. Duplicate check against already processed events
+            if seq in session.processed:
+                rec = session.processed[seq]
+                if rec.payload_canonical == payload_canon:
+                    return rec.status_code, rec.response_body
+                return 409, {"error": "PAYLOAD_MISMATCH"}
+
+            # 2. Stale seq check (night has already moved past this seq without it)
+            if seq < session.next_expected_seq:
+                return 409, {"error": "STALE_SEQ"}
+
+            # 3. Duplicate check against currently buffered out-of-order events
+            if seq in session.waiting:
+                existing = session.waiting[seq]
+                if existing.payload_canonical != payload_canon:
+                    return 409, {"error": "PAYLOAD_MISMATCH"}
+                wait_future = existing.future
+            elif seq == session.next_expected_seq:
+                # 4. In-order event: process immediately and drain any ready buffered events
+                status, body = await self._process_and_record(session, event, payload_canon)
+                await self._drain_ready(session)
+                self._reschedule_gap_timer(session)
+                return status, body
+            else:
+                # 5. Future event (out-of-order): buffer and arm gap timer
+                loop = asyncio.get_running_loop()
+                fut: asyncio.Future[tuple[int, dict[str, Any]]] = loop.create_future()
+                session.waiting[seq] = WaitingEvent(
+                    seq=seq,
+                    event=event,
+                    payload_canonical=payload_canon,
+                    future=fut,
+                )
+                self._ensure_gap_timer(session)
+                wait_future = fut
+
+        # Release lock while waiting for missing seq(s) or gap timeout
+        assert wait_future is not None
+        return await asyncio.shield(wait_future)
+
+    async def _process_and_record(
+        self,
+        session: SessionState,
+        event: dict[str, Any],
+        payload_canon: str,
+    ) -> tuple[int, dict[str, Any]]:
+        seq: int = event["seq"]
+        status, body = await self._processor(session, event)
+        session.processed[seq] = ProcessedRecord(
+            payload_canonical=payload_canon,
+            status_code=status,
+            response_body=body,
+        )
+        session.next_expected_seq = seq + 1
+        return status, body
+
+    async def _drain_ready(self, session: SessionState) -> None:
+        """Process all contiguous buffered events starting at session.next_expected_seq."""
+        while session.next_expected_seq in session.waiting:
+            w = session.waiting.pop(session.next_expected_seq)
+            status, body = await self._process_and_record(session, w.event, w.payload_canonical)
+            if not w.future.done():
+                w.future.set_result((status, body))
+
+    def _cancel_gap_timer(self, session: SessionState) -> None:
+        if session.gap_timer_handle is not None:
+            session.gap_timer_handle.cancel()
+            session.gap_timer_handle = None
+
+    def _ensure_gap_timer(self, session: SessionState) -> None:
+        if session.gap_timer_handle is None and session.waiting:
+            loop = asyncio.get_running_loop()
+            delay_s = session.gap_timeout_ms / 1000.0
+            session.gap_timer_handle = loop.call_later(
+                delay_s,
+                lambda: asyncio.create_task(self._on_gap_timeout(session)),
+            )
+
+    def _reschedule_gap_timer(self, session: SessionState) -> None:
+        self._cancel_gap_timer(session)
+        if session.waiting:
+            self._ensure_gap_timer(session)
+
+    async def _on_gap_timeout(self, session: SessionState) -> None:
+        """Called when gap_timeout_ms expires while waiting for a missing seq."""
+        async with session.lock:
+            session.gap_timer_handle = None
+            if not session.waiting:
+                return
+            # Give up missing seq(s) up to the smallest buffered seq
+            next_avail = min(session.waiting.keys())
+            if next_avail > session.next_expected_seq:
+                session.next_expected_seq = next_avail
+            await self._drain_ready(session)
+            self._reschedule_gap_timer(session)
