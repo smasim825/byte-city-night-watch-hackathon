@@ -342,8 +342,9 @@ class GeminiPool:
         # gemini-3.7/3.8-flash, flash-latest and 3.1-flash-lite were rate-limited or overloaded; 2.5-* gave 404.
         models = _split_keys(os.getenv("GEMINI_MODELS", ""))
         if not models:
+            # gemini-flash-lite-latest: 6/6 with a fresh key at 20:10 (each model has its own daily quota).
             models = _split_keys("gemini-3.6-flash", "gemini-3-flash-preview", "gemini-3.5-flash",
-                                 "gemini-3.5-flash-lite", os.getenv("GEMINI_MODEL", ""))
+                                 "gemini-3.5-flash-lite", "gemini-flash-lite-latest", os.getenv("GEMINI_MODEL", ""))
         self.models = models
         self.thinking = os.getenv("GEMINI_THINKING", "low").strip().lower()  # off | low | default
         # Own variable name: Render still has LLM_TIMEOUT_SECONDS=5 from the old compiler, which cut calls short.
@@ -504,7 +505,9 @@ class GeminiPool:
         if resp.status_code == 429:
             m = re.search(r'"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"', resp.text)
             wait = float(m.group(1)) if m else 20.0
-            self.cool_until[(ki, model)] = time.monotonic() + min(max(wait, 2.0), 65.0)
+            if any("PerDay" in q for q in quota):
+                wait = 1800.0  # the free tier's daily quota of this key and model is used up: look again in 30 min
+            self.cool_until[(ki, model)] = time.monotonic() + min(max(wait, 2.0), 1800.0)
             raise _Retry(f"{model} rate limited")
         if resp.status_code == 400 and "thinking" in resp.text.lower() and model not in self.no_thinking:
             self.no_thinking.add(model)
