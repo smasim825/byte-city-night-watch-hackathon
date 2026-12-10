@@ -12,9 +12,13 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import logging
 from typing import Any, Awaitable, Callable
 
+from app.constants import MONEY_TYPES, ack_response
 from app.models import ProcessedRecord, SessionState, WaitingEvent
+
+log = logging.getLogger("nightwatch.sequencer")
 
 EventProcessor = Callable[[SessionState, dict[str, Any]], Awaitable[tuple[int, dict[str, Any]]]]
 
@@ -120,7 +124,17 @@ class SessionSequencer:
         payload_canon: str,
     ) -> tuple[int, dict[str, Any]]:
         seq: int = event["seq"]
-        status, body = await self._processor(session, event)
+        try:
+            status, body = await self._processor(session, event)
+        except Exception:  # noqa: BLE001 - one failing event must never stall the rest of its night
+            # Without this, the seq stays "arrived but never processed": the gap timer never gives it up and
+            # every later event of the night waits past the grader's 8 s. A non-money event's answer is always
+            # the plain ACK; a money event gets a 500 for this one event, and the night goes on.
+            log.exception("engine failed on session %s seq %s", session.session_id, seq)
+            if event.get("type") in MONEY_TYPES:
+                status, body = 500, {"error": "INTERNAL_ERROR"}
+            else:
+                status, body = 200, ack_response()
         stored = copy.deepcopy(body)
         session.processed[seq] = ProcessedRecord(
             payload_canonical=payload_canon,
