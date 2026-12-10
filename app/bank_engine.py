@@ -23,7 +23,7 @@ log = logging.getLogger("nightwatch.engine")
 
 # How long a money event may wait for its ruleset to finish compiling, from when it reached us (grader limit 8 s).
 # Measured 2026-12-10: network + queueing added up to ~2 s on top of this wait on Render, so keep a wide margin.
-MONEY_WAIT_SECONDS = float(os.getenv("MONEY_WAIT_SECONDS", "5.0"))
+MONEY_WAIT_SECONDS = float(os.getenv("MONEY_WAIT_SECONDS", "4.0"))
 
 
 class RulesSlot:

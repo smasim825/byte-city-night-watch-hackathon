@@ -37,6 +37,9 @@ class SessionSequencer:
         self._processor = processor
         self._session_lock = asyncio.Lock()
         self._gap_tasks: set[asyncio.Task[None]] = set()
+        # Requests inside /decide that have not reached their session yet (main.py keeps this count).
+        # Under load they can lag; a gap is not given up while they may still carry the missing seq.
+        self.intake = 0
 
     async def handle_event(self, event: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         session_id: str = event["session_id"]
@@ -180,8 +183,17 @@ class SessionSequencer:
             session.gap_timer_handle = None
             if not session.waiting:
                 return
-            # Give up every missing seq up to the smallest buffered one.
             next_avail = min(session.waiting.keys())
+            loop = asyncio.get_running_loop()
+            missing = range(session.next_expected_seq, next_avail)
+            first = min(session.arrival.get(s, loop.time()) for s in session.waiting)
+            hard_due = first + session.gap_timeout_ms / 1000.0 + 1.5
+            # A missing seq that already reached us is only queued behind the lock: never give it up.
+            # Requests still being read in may carry it: wait a little longer, at most 1.5 s more.
+            if any(s in session.arrival for s in missing) or (self.intake > 0 and loop.time() < hard_due):
+                session.gap_timer_handle = loop.call_later(0.05, lambda g=gen: self._spawn_gap_timeout(session, g))
+                return
+            # Give up every missing seq up to the smallest buffered one.
             if next_avail > session.next_expected_seq:
                 session.next_expected_seq = next_avail
             await self._drain_ready(session)

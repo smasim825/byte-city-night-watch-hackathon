@@ -73,6 +73,14 @@ async def health() -> dict[str, str]:
 
 @app.post("/decide")
 async def decide(request: Request) -> JSONResponse:
+    sequencer.intake += 1
+    try:
+        return await _decide(request)
+    finally:
+        sequencer.intake -= 1 if not getattr(request.state, "entered", False) else 0
+
+
+async def _decide(request: Request) -> JSONResponse:
     # 1. Parse the raw body (400 MALFORMED_JSON if it is not valid JSON or not a JSON object).
     raw_bytes = await request.body()
     try:
@@ -93,6 +101,8 @@ async def decide(request: Request) -> JSONResponse:
         return JSONResponse(status_code=status_code, content=err_body)
 
     # 3. Ordered, idempotent, concurrency-safe execution.
+    sequencer.intake -= 1  # it reaches its session now (arrival is recorded first thing in handle_event)
+    request.state.entered = True
     status_code, resp_body = await sequencer.handle_event(payload)
     return JSONResponse(status_code=status_code, content=resp_body)
 
