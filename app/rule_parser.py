@@ -1017,3 +1017,86 @@ class _Parser:
             return ""  # type: ignore[return-value]
         slug = re.sub(r"[^a-z0-9]+", "_", low)[:40].strip("_") or "clause"
         return f"f.unknown_{slug}"
+
+
+# --------------------------------------------------------------------------- fact hints
+_OR_N = re.compile(r"\b(-?\d+)\s+or\s+(more|less)\b", re.I)
+_SPLIT_MAIN = re.compile(
+    r";|:|\band\b|\bboth\b|\beither\b|\bit is not the case that\b|\bany one of these\b|\ball of these\b"
+    r"|\bthree things\b|\bfirst\b|\bsecond\b|\bthird\b|\bon top of\b",
+    re.I,
+)
+
+
+def hint_facts(text: str) -> list[str]:
+    """Built-in facts and f.* features a rule text names, found phrase by phrase.
+
+    Used only when the whole rule could not be compiled in time: the rule then never matches, but the facts it
+    reads are still echoed in `facts` (Problem Statement 8.2 grades every value separately). Never raises.
+    """
+    from app.constants import BUILTIN_FACTS, FEATURE_KEYWORDS  # local import: constants imports nothing from here
+
+    wanted = BUILTIN_FACTS | FEATURE_KEYWORDS
+    found: list[str] = []
+    try:
+        p = _Parser()
+        raw = _norm(text)
+        try:
+            cond = p._condition_text(raw)
+        except Exception:
+            cond = raw
+        cond = re.sub(r"\([^)]*\)", " ", cond)  # "(transfers, MFS cash-outs, ...)" only lists the four kinds
+        quotes: dict[str, str] = {}
+
+        def stash(m: re.Match[str]) -> str:
+            k = f"QQ{len(quotes)}QQ"
+            quotes[k] = m.group(0)
+            return k
+
+        safe = re.sub(r'"[^"]*"', stash, cond)
+        safe = _OR_N.sub(lambda m: f"{m.group(1)} OR_{m.group(2).upper()}", safe)
+
+        def restore(s: str) -> str:
+            s = re.sub(r"OR_(MORE|LESS)", lambda m: "or " + m.group(1).lower(), s)
+            for k, v in quotes.items():
+                s = s.replace(k, v)
+            return s
+
+        def link(piece: str) -> str | None:
+            piece = restore(piece).strip(" ,;.:")
+            if len(piece) < 6:
+                return None
+            variants = [piece,
+                        re.sub(r"\b(?:at least|no less than)\s+(-?\d+)", r"\1 or more", piece, flags=re.I),
+                        re.sub(r"\b(?:at most|no more than)\s+(-?\d+)", r"\1 or less", piece, flags=re.I),
+                        re.sub(r"\bis equal to (?:true|false|null)\b.*$", "is 1 or more", piece, flags=re.I)]
+            for v in variants:
+                try:
+                    fact = _Parser()._leaf(v).get("fact")
+                except Exception:
+                    continue
+                if fact in wanted:
+                    return fact
+            return None
+
+        def add(fact: str | None) -> bool:
+            if fact is not None and fact not in found:
+                found.append(fact)
+            return fact is not None
+
+        def walk(piece: str, seps: list[str]) -> None:
+            """Link the biggest piece that links; split it further (commas, then "or") only when it does not."""
+            if add(link(piece)) or not seps:
+                return
+            parts = re.split(seps[0], piece, flags=re.I)
+            if len(parts) == 1:
+                walk(piece, seps[1:])
+                return
+            for part in parts:
+                walk(part, seps[1:])
+
+        for piece in _SPLIT_MAIN.split(safe):
+            walk(piece, [r",", r"\bor\b"])
+    except Exception:
+        return found
+    return found

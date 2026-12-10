@@ -152,6 +152,10 @@ def evaluate_ruleset(
     referenced_names: list[str] = []
     for rule in enabled_rules:
         collect_referenced_facts(rule.when, referenced_names)
+    for rule in ruleset.rules:  # rules not compiled in time: never match, but their facts are still echoed
+        for name in getattr(rule, "echo_facts", None) or []:
+            if name not in referenced_names:
+                referenced_names.append(name)
 
     reported_facts: dict[str, Any] = {}
     for name in referenced_names:

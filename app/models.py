@@ -17,6 +17,8 @@ class CompiledRule:
     reason: str
     freeze: bool = False
     stop: bool = False
+    # Facts the text names, echoed in `facts` while the rule itself could not be compiled (never matches).
+    echo_facts: list[str] = field(default_factory=list)
 
 
 @dataclass
