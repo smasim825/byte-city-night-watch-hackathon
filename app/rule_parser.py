@@ -202,10 +202,23 @@ class _Parser:
         )
         if together:
             return self._join("all", self._split_items(together.group(1)))
-        all_of = re.match(r"all of these\s*:\s*(.*)$", text, flags=re.I | re.S)
+        both_of = re.match(r"both of these(?:\s+are true)?\s*:\s*(.*)$", text, flags=re.I | re.S)
+        if both_of:
+            body = both_of.group(1)
+            # Handle "A, and any one of these is true: B; C; ..."
+            nested = re.split(
+                r",?\s*\band\s+(?=(?:any one of these|all of these|both of these)\b)",
+                body,
+                maxsplit=1,
+                flags=re.I,
+            )
+            if len(nested) == 2:
+                return self._join("all", [self.parse_condition(nested[0]), self.parse_condition(nested[1])])
+            return self._join("all", self._split_items(body))
+        all_of = re.match(r"all of these(?:\s+are true)?\s*:\s*(.*)$", text, flags=re.I | re.S)
         if all_of:
             return self._join("all", self._split_items(all_of.group(1)))
-        any_of = re.match(r"any one of these\s*:\s*(.*)$", text, flags=re.I | re.S)
+        any_of = re.match(r"any one of these(?:\s+is true)?\s*:\s*(.*)$", text, flags=re.I | re.S)
         if any_of:
             return self._join("any", self._split_items(any_of.group(1)))
 
@@ -236,14 +249,44 @@ class _Parser:
 
     def _split_items(self, text: str) -> list[dict[str, Any]]:
         protected = self._sub_groups(self._protect(text))
+        # Prefer semicolon delimiter when present outside quotes (used when items themselves contain commas)
+        if self._has_char_outside_quotes(protected, ";"):
+            raw_parts = self._split_char(protected, ";")
+        else:
+            raw_parts = self._split_commas(protected)
         nodes: list[dict[str, Any]] = []
-        for part in self._split_commas(protected):
-            part = re.sub(r"^\s*and\s+", "", part.strip(), flags=re.I).strip(" ,;.")
+        for part in raw_parts:
+            part = re.sub(r"^\s*(?:and|or)\s+", "", part.strip(), flags=re.I).strip(" ,;.")
             if part:
                 nodes.append(self.parse_condition(self._restore(part)))
         if not nodes:
             raise RuleParseError("empty spoken list")
         return nodes
+
+    def _has_char_outside_quotes(self, text: str, target: str) -> bool:
+        in_q = False
+        for ch in text:
+            if ch == '"':
+                in_q = not in_q
+            elif ch == target and not in_q:
+                return True
+        return False
+
+    def _split_char(self, text: str, sep: str) -> list[str]:
+        parts: list[str] = []
+        buf: list[str] = []
+        in_q = False
+        for ch in text:
+            if ch == '"':
+                in_q = not in_q
+                buf.append(ch)
+            elif ch == sep and not in_q:
+                parts.append("".join(buf))
+                buf = []
+            else:
+                buf.append(ch)
+        parts.append("".join(buf))
+        return parts
 
     def _protect(self, text: str) -> str:
         def stash(match: re.Match[str]) -> str:
@@ -252,6 +295,10 @@ class _Parser:
             return key
 
         text = re.sub(r"\([^)]*\)", stash, text)
+        text = re.sub(r"\bis missing or null\b", stash, text, flags=re.I)
+        text = re.sub(r"\blogins or transfers\b", stash, text, flags=re.I)
+        text = re.sub(r"\btransfers or logins\b", stash, text, flags=re.I)
+        text = re.sub(r"\btransfers? or mfs cash-?outs?\b", stash, text, flags=re.I)
         text = re.sub(r"\bor more\b", "«ORM»", text, flags=re.I)
         text = re.sub(r"\bor less\b", "«ORL»", text, flags=re.I)
         return text
@@ -398,13 +445,11 @@ class _Parser:
         if re.search(r"\bis missing or null\b", low):
             return {"fact": self._subject_fact(low), "op": "is_missing", "value": True}
 
-        new_payee = self._new_payee(low)
-        if new_payee is not None:
-            return new_payee
-
-        fraud = self._confirmed_fraud(low)
-        if fraud is not None:
-            return fraud
+        # Handle explicit type-annotated comparisons first (e.g. "equals the number 1", 'the string "7000"')
+        if re.search(r"\bthe number\s+-?\d+|\bthe string\s+\"", low):
+            typed = self._bool_or_string(text)
+            if typed is not None:
+                return typed
 
         if "minutes ago" in low or re.search(r"\bminutes since\b", low):
             return self._mins_since(text)
@@ -418,6 +463,14 @@ class _Parser:
         if feature is not None:
             op, value = self._comparison(text, feature=feature)
             return {"fact": feature, "op": op, "value": value}
+
+        new_payee = self._new_payee(low)
+        if new_payee is not None:
+            return new_payee
+
+        fraud = self._confirmed_fraud(low)
+        if fraud is not None:
+            return fraud
 
         latest = self._latest_field(text)
         if latest is not None:
@@ -440,6 +493,14 @@ class _Parser:
             built = builder(text)
             if built is not None:
                 return built
+
+        # Unknown fact with a valid numeric boundary (e.g. "the customer's risk score is 80 or more")
+        # Rule Language §1.4 & §1.6.5: anything not in the keyword table counts as missing.
+        try:
+            op, value = self._comparison(text, feature="")
+            return {"fact": "f.unknown_fact", "op": op, "value": value}
+        except RuleParseError:
+            pass
 
         raise RuleParseError(f"could not link clause to a keyword: {text}")
 
@@ -524,8 +585,8 @@ class _Parser:
         return int(m.group(1)) if m else None
 
     def _includes_current(self, low: str) -> bool:
-        # "not counting this one" contains "counting this": drop the negated phrase first.
-        low = re.sub(r"\bnot (?:counting|including) this", " ", low)
+        if self._excludes_current(low):
+            return False
         return bool(
             re.search(
                 r"including this|counting this|this (?:event|one|payment) also counts|"
@@ -552,7 +613,7 @@ class _Parser:
         includes = self._includes_current(low)
 
         if re.search(r"card", low) and window == 10 and re.search(
-            r"at most 100|100 or less|no more than 100|small", low
+            r"at most 100|100\s+(?:taka\s+)?or less|no more than 100|small", low
         ):
             return "f.small_card_10m"
         if "device" in low and window == 60 and re.search(r"\b10000\b", low) and re.search(
@@ -733,9 +794,9 @@ class _Parser:
 
     def _geo_home(self, text: str) -> dict[str, Any] | None:
         low = text.lower()
-        if not re.search(r"home city|home geo|usual city|their home", low):
+        if not re.search(r"home city|home geo|usual city|their home|home district", low):
             return None
-        value = not bool(re.search(r"\bnot\b|outside", low))
+        value = not bool(re.search(r"\bnot\b|outside|\bfalse\b", low))
         return {"fact": "txn.geo_is_home", "op": "eq", "value": value}
 
     def _event_type(self, text: str) -> dict[str, Any] | None:
@@ -812,8 +873,8 @@ class _Parser:
         scrub = re.sub(r"\b\d+\s+minutes ago\b", " ", scrub, flags=re.I)
         scrub = re.sub(r"\b\d+\s+days ago\b", " ", scrub, flags=re.I)
         if feature == "f.small_card_10m":
-            scrub = re.sub(r"\b(?:at most|no more than)\s+100\b", " ", scrub, flags=re.I)
-            scrub = re.sub(r"\b100\s+or less\b", " ", scrub, flags=re.I)
+            scrub = re.sub(r"\b(?:at most|no more than)\s+100(?:\s+taka)?\b", " ", scrub, flags=re.I)
+            scrub = re.sub(r"\b100\s+(?:taka\s+)?or less\b", " ", scrub, flags=re.I)
         if feature == "f.dev_big_60m":
             scrub = re.sub(r"\bat least\s+10000\b", " ", scrub, flags=re.I)
             scrub = re.sub(r"\b10000\s+or more\b", " ", scrub, flags=re.I)
@@ -845,7 +906,7 @@ class _Parser:
     def _text_fact(self, low: str) -> str:
         if "memo" in low and re.search(r"cash-?out", low):
             return "f.last_out_memo"
-        if re.search(r"last memo|latest memo|previous memo", low):
+        if re.search(r"last memo|latest memo|previous memo|memo of the latest", low):
             return "f.last_memo"
         if "memo" in low:
             return "event.memo"
@@ -908,14 +969,14 @@ class _Parser:
             (r"minutes since .*sim|sim swap", "f.mins_since_sim_swap"),
             (r"available balance|account balance", "account.balance"),
             (r"\bhour\b", "txn.hour"),
-            (r"home city|home geo|usual city", "txn.geo_is_home"),
+            (r"home city|home geo|usual city|home district", "txn.geo_is_home"),
             (r"percent|monthly average", "txn.amount_pct_of_monthly_avg"),
-            (r"new payee|never paid", "counterparty.is_new"),
+            (r"new payee|never paid|payee is new", "counterparty.is_new"),
             (r"confirmed fraud|fraudster", "counterparty.confirmed_fraud"),
             (r"first paid this payee|first seen", "counterparty.first_seen_days"),
             (r"beneficiar", "counterparty.mins_since_beneficiary_add"),
             (r"last outgoing memo|latest outgoing memo", "f.last_out_memo"),
-            (r"last memo|latest memo", "f.last_memo"),
+            (r"last memo|latest memo|memo of the latest", "f.last_memo"),
             (r"reset method|password reset", "f.last_reset_method"),
             (r"new device", "f.new_device"),
             (r"payee'?s name|counterparty name", "event.counterparty.name"),
@@ -932,8 +993,8 @@ class _Parser:
             (r"home geo|usual city", "event.customer.home_geo"),
             (r"\bgeo\b|\bcity\b|\bplace\b", "event.geo"),
             (r"\bdevice\b", "event.device_id"),
-            (r"merchant country|merchant's country", "event.merchant.country"),
-            (r"merchant category|merchant'?s category|what the merchant sells", "event.merchant.category"),
+            (r"merchant(?:'s)? country", "event.merchant.country"),
+            (r"merchant(?:'s)? category", "event.merchant.category"),
             (r"merchant", "event.merchant.id"),
             (r"entry mode", "event.entry_mode"),
             (r"biller", "event.biller_category"),

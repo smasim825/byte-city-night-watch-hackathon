@@ -158,9 +158,7 @@ def validate_event(
         return _err(400, "INVALID_FIELD")
     if not _is_int(event["seq"]) or event["seq"] < 1:
         return _err(400, "INVALID_FIELD")
-    if not isinstance(event["type"], str):
-        return _err(400, "INVALID_FIELD")
-    if event["type"] not in EVENT_TYPES:
+    if not isinstance(event["type"], str) or event["type"] not in EVENT_TYPES:
         return _err(400, "UNKNOWN_TYPE")
     if not _is_valid_ts(event["ts"]) or not _is_valid_ts(event["received_at"]):
         return _err(400, "INVALID_FIELD")
