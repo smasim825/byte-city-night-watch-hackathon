@@ -209,7 +209,14 @@ class SessionSequencer:
             hard_due = first + session.gap_timeout_ms / 1000.0 + 2.5
             # A missing seq that already reached us is only queued behind the lock: never give it up (when it is
             # processed or held back, the timer is armed again). No polling: that costs CPU exactly under load.
-            if any(s in session.arrival for s in missing):
+            # Walk whichever is smaller: the gap, or the seqs that reached us. A huge seq (no upper bound in the
+            # spec) makes the gap billions long, and walking it would block the whole event loop.
+            if len(missing) <= len(session.arrival):
+                reached = any(s in session.arrival for s in missing)
+            else:
+                lo, hi = session.next_expected_seq, next_avail
+                reached = any(lo <= s < hi for s in session.arrival)
+            if reached:
                 return
             # Server busy (requests still being read in, or the loop lagging): one more wait, to at most 2.5 s past the timeout.
             busy = self.intake > 0 or self.loop_lag > 0.05
