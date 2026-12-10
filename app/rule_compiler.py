@@ -240,7 +240,7 @@ class RuleCompiler:
         self._cache: dict[str, dict[str, Any]] = {}
         self._provider = os.getenv("LLM_PROVIDER", "gemini").strip().lower()
         self._gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
-        self._gemini_model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+        self._gemini_model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
         self._openai_key = os.getenv("OPENAI_API_KEY", "").strip()
         self._openai_model = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
         self._timeout = float(os.getenv("LLM_TIMEOUT_SECONDS", "5.0"))
@@ -322,16 +322,14 @@ class RuleCompiler:
             llm_fn = self._call_openai
 
         if llm_fn is not None:
-            last_err: Exception | None = None
             for _attempt in range(2):
                 try:
                     result = await llm_fn(text)
                     validated = _validate_compiled_dict(result)
                     self._cache[text] = validated
                     return validated
-                except Exception as exc:  # noqa: BLE001
-                    last_err = exc
-            raise RuleCompilationError(f"LLM compilation failed after retry: {last_err}")
+                except Exception:  # noqa: BLE001
+                    pass
 
         # 3. Secondary simple deterministic fallback
         det = _deterministic_compile_rule(text)
