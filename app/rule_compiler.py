@@ -273,6 +273,9 @@ def _uncompiled(c: dict[str, Any] | None) -> bool:
     return c is None or (c.get("source") is None and c.get("when") == NEVER)
 
 
+_UNDEFINED_WINDOW = re.compile(r"^f\.unknown_(?:out_count|failed_logins|card_count)_\d+m$")
+
+
 def check_condition(text: str, cond: dict[str, Any]) -> list[str]:
     """Problems of a (cleaned) condition against its text. Empty list = plausible."""
     problems: list[str] = []
@@ -282,7 +285,10 @@ def check_condition(text: str, cond: dict[str, Any]) -> list[str]:
     for leaf in _leaves(cond):
         f, op, v = leaf["fact"], leaf["op"], leaf["value"]
         facts.append(f)
-        if f not in KEYWORDS and not f.startswith("undefined"):
+        # "undefined.*" (LLM) and the parser's window markers (f.unknown_failed_logins_50m: a window the table does
+        # not define) are always missing on purpose. Any other unknown name (incl. the parser's generic
+        # "f.unknown_fact" = a clause it did not understand) is a guess and is rejected.
+        if f not in KEYWORDS and not f.startswith("undefined") and not _UNDEFINED_WINDOW.match(f):
             problems.append(f'fact "{f}" is not a keyword of the table (use "undefined.<name>" only for things '
                             "the table really does not define)")
         if op in ("gt", "gte", "lt", "lte") and not _is_int(v):
