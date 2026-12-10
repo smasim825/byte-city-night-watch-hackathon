@@ -12,7 +12,7 @@ spoken in English into exact rules, and returns the one correct JSON answer for 
 
 | File | What it does |
 |---|---|
-| `app/main.py` | FastAPI app. Reads the raw body (`MALFORMED_JSON` for non-JSON, NaN/Infinity or non-objects), validates, hands the event to the sequencer. Token-protected `/debug/*` endpoints for the team's own tests. |
+| `app/main.py` | FastAPI app. Reads the raw body (`MALFORMED_JSON` for non-JSON, NaN/Infinity or non-objects), validates, hands the event to the sequencer. Token-protected, read-only `/debug/stats` and `/debug/models` for the team's own checks. |
 | `app/validator.py` | Strict request validation: `MISSING_FIELD`, `INVALID_FIELD`, `UNKNOWN_TYPE`, `UNKNOWN_SESSION`, `UNKNOWN_ACCOUNT`. An invalid event changes nothing and does not take its seq's turn. |
 | `app/sequencer.py` | One state per `session_id`. Processes events strictly in `seq` order: holds back early events, gives up a missing seq after `gap_timeout_ms`, answers duplicates with the stored first answer, `409 PAYLOAD_MISMATCH` for a changed payload, `409 STALE_SEQ` for a late copy of a given-up seq. One lock per night, so a rush of requests for one account is applied one at a time. |
 | `app/bank_engine.py` | The decision pipeline: money in, frozen account, funds, rule engine, hold capacity per Dhaka hour, freeze, apply. Analyst verdicts (release, capture, INTERNAL credit, confirmed-fraud payees). Rulesets are acknowledged at once and compiled in the background; a money event waits a few seconds for the compile and always answers inside the 8 s limit. |
@@ -68,16 +68,21 @@ field (status, decision, reason_codes, matched_rules, actions, balance_after, ev
 
 ## Tech stack
 
-Python 3.12, FastAPI, Uvicorn, HTTPX, python-dotenv, pytest; Google Gemini API; Docker; hosted on Render.
+Python 3.12, FastAPI, Uvicorn (one worker), HTTPX, python-dotenv, pytest; Google Gemini API; Docker, hosted on
+Render.
 
 ## AI tools used
 
-- **In the service:** Google Gemini API (Gemini Flash / Flash-Lite models) translates each English rule text into
-  the rule language at compile time. Decisions themselves are made by the deterministic engine, never by the LLM.
-- **To build and test it:** Claude Code (Anthropic) as a coding assistant for code, tests and reviews; Google
+- **In the service:** Google Gemini API translates each English rule text into the rule language at compile time.
+  Default model pool: `gemini-3.6-flash`, `gemini-3-flash-preview`, `gemini-3.5-flash`, `gemini-3.5-flash-lite`,
+  `gemini-flash-lite-latest` (plus `GEMINI_MODEL` / `GEMINI_MODELS` if set). Decisions themselves are made by the
+  deterministic engine, never by the LLM.
+- **AI coding assistants used to build and test it:** Claude Code (Anthropic) for code, tests and reviews; Google
   Antigravity CLI and Gemini to reword test rules for robustness tests.
+- **Other team members' AI coding assistants:** TO BE CONFIRMED BY THE TEAM BEFORE SUBMISSION.
 
 ## Credits
 
-Open-source libraries: FastAPI and Starlette, Pydantic, Uvicorn, HTTPX, python-dotenv, pytest (each under its own
-MIT or BSD licence). Problem statement, rule language and Night 0 data: RUET CSE Fest 2K27 organisers.
+Open-source libraries (from `requirements.txt`): FastAPI (MIT) with Starlette (BSD-3-Clause) and Pydantic (MIT);
+Uvicorn with its `[standard]` extras (BSD-3-Clause); HTTPX (BSD-3-Clause); python-dotenv (BSD-3-Clause); pytest
+(MIT). Problem statement, rule language and Night 0 data: RUET CSE Fest 2K27 organisers.
