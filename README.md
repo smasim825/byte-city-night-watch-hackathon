@@ -8,6 +8,44 @@ spoken in English into exact rules, and returns the one correct JSON answer for 
 - `POST /decide` -> one JSON answer per event (decision, reason_codes, matched_rules, actions, balance_after, facts,
   explanation), or `400`/`409` with `{"error": CODE}`
 
+## Architecture
+
+![Night Watch Architecture](docs/architecture.jpg)
+
+```mermaid
+flowchart LR
+    C["Grader / Client"] -->|"POST /decide (8s limit)"| V["Validator (400)"]
+    V --> S["Sequencer (per-session lock, 1500ms gap buffer, 409)"]
+    S -->|"SESSION_START / RULES_UPDATE -> instant ACK"| RS["RuleSlot (bg compile: Parser + Gemini + Checker)"]
+    S -->|"Money / Non-money events"| B["Bank Engine (7-step pipeline)"]
+    RS --> B
+    B --> F["Facts Engine (8 built-in + 49 f.*)"]
+    F --> E["Rule Evaluator (priority + stop)"]
+    E --> L["Ledger & Response"]
+```
+
+## API Endpoints & Example Calls
+
+### `GET /health`
+```bash
+curl https://byte-city-night-watch-hackathon.onrender.com/health
+# {"status":"ok"}
+```
+
+### `POST /decide`
+```bash
+curl -X POST https://byte-city-night-watch-hackathon.onrender.com/decide \
+  -H "Content-Type: application/json" \
+  -d '{
+    "session_id": "S-014",
+    "seq": 1,
+    "type": "SESSION_START",
+    "ts": "2026-12-10T22:30:00+06:00",
+    "received_at": "2026-12-10T22:30:00+06:00",
+    "config": { "...": "..." }
+  }'
+```
+
 ## How it works
 
 | File | What it does |
