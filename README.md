@@ -1,1 +1,83 @@
-# byte-city-night-watch-hackathon
+# Night Watch: real-time fraud rule engine (Byte City AI Hackathon, Mission 01)
+
+RUET CSE Fest 2K27, online preliminary, 10 December 2026. One HTTPS service that receives every event of many
+simulated banking nights, puts each night back in order, keeps balances, holds and freezes, turns fraud rules
+spoken in English into exact rules, and returns the one correct JSON answer for every event.
+
+- `GET /health` -> `{"status":"ok"}`
+- `POST /decide` -> one JSON answer per event (decision, reason_codes, matched_rules, actions, balance_after, facts,
+  explanation), or `400`/`409` with `{"error": CODE}`
+
+## How it works
+
+| File | What it does |
+|---|---|
+| `app/main.py` | FastAPI app. Reads the raw body (`MALFORMED_JSON` for non-JSON, NaN/Infinity or non-objects), validates, hands the event to the sequencer. Token-protected `/debug/*` endpoints for the team's own tests. |
+| `app/validator.py` | Strict request validation: `MISSING_FIELD`, `INVALID_FIELD`, `UNKNOWN_TYPE`, `UNKNOWN_SESSION`, `UNKNOWN_ACCOUNT`. An invalid event changes nothing and does not take its seq's turn. |
+| `app/sequencer.py` | One state per `session_id`. Processes events strictly in `seq` order: holds back early events, gives up a missing seq after `gap_timeout_ms`, answers duplicates with the stored first answer, `409 PAYLOAD_MISMATCH` for a changed payload, `409 STALE_SEQ` for a late copy of a given-up seq. One lock per night, so a rush of requests for one account is applied one at a time. |
+| `app/bank_engine.py` | The decision pipeline: money in, frozen account, funds, rule engine, hold capacity per Dhaka hour, freeze, apply. Analyst verdicts (release, capture, INTERNAL credit, confirmed-fraud payees). Rulesets are acknowledged at once and compiled in the background; a money event waits a few seconds for the compile and always answers inside the 8 s limit. |
+| `app/facts_engine.py` | Built-in facts (`account.balance`, `txn.hour`, ...) and all 49 features of the keyword table, computed from the night's history with the exact windows, keys and "current event counts" rules. |
+| `app/rule_evaluator.py` | Evaluates compiled conditions: `all`/`any`/`not`, the 11 operators, strict JSON types, missing facts, NFC + lower-case `contains_any`, priority then id ordering, `stop`, default decision. |
+| `app/rule_compiler.py` | English rule text -> compiled rule. Candidates come from a deterministic parser and from Gemini (small batches, several models, hedged requests, back-off on rate limits). Every candidate is checked against the text (numbers, quoted values, outcome words, known keywords only) before use; two agreeing sources win. If nothing passes, the rule never matches rather than guessing. |
+| `app/rule_parser.py` | The deterministic parser for the desk's phrasing conventions (Rule Language §1.7), also used as the fallback when no LLM answer is available. |
+| `app/schema.py`, `app/models.py`, `app/constants.py` | Field schema per event type (unlisted fields are ignored), data classes, keyword table and enums. |
+
+State is kept in memory, so the service must run as exactly one process (one worker).
+
+## Setup
+
+Python 3.12.
+
+```bash
+pip install -r requirements.txt
+export GEMINI_API_KEY=...            # optional: without a key the deterministic parser compiles the rules
+uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
+```
+
+Docker (this is how it is deployed on Render):
+
+```bash
+docker build -t nightwatch .
+docker run -p 8000:8000 -e GEMINI_API_KEY=... nightwatch
+```
+
+Environment variables (all optional):
+
+| Variable | Meaning |
+|---|---|
+| `GEMINI_API_KEY`, `GEMINI_API_KEYS` (comma list), `GEMINI_API_KEY_1`..`_9`, `GOOGLE_API_KEY` | Gemini API keys; requests are spread over all of them |
+| `GEMINI_MODELS` | Comma list of Gemini models to use instead of the built-in pool |
+| `GEMINI_CALL_TIMEOUT` (12), `LLM_HEDGE_SECONDS` (5), `LLM_BATCH` (3), `LLM_MAX_ROUNDS` (3), `COMPILE_BUDGET_SECONDS` (40), `GEMINI_THINKING` | LLM call tuning |
+| `MONEY_WAIT_SECONDS` (4.0) | How long a money event waits for a ruleset that is still compiling |
+| `RENDER_EXTERNAL_URL` or `KEEPALIVE_URL` | Public URL the service pings every 4 minutes so free hosting does not sleep |
+
+## Tests
+
+```bash
+python -m pytest tests/test_night_0.py          # the organisers' Night 0 and per-dimension suites
+python tests/nw/selfcheck.py                    # the independent oracle reproduces Night 0 exactly
+python tests/nw/run.py                          # 24 scripted nights scored per rubric dimension (engine only)
+python tests/nw/run.py --real-compiler          # same, with the service's own English compiler
+python tests/nw/check_compiler.py               # compiler alone, rule by rule
+python tests/nw/fuzz.py --nights 400            # random nights and rulesets: engine vs oracle, field by field
+python tests/nw/fuzz.py --ooo --nights 100      # same with out-of-order waves, rushes, drops, late copies
+```
+
+`tests/nw/oracle.py` is a reference engine written only from the two problem PDFs. The runners compare every graded
+field (status, decision, reason_codes, matched_rules, actions, balance_after, every fact) with it.
+
+## Tech stack
+
+Python 3.12, FastAPI, Uvicorn, HTTPX, python-dotenv, pytest; Google Gemini API; Docker; hosted on Render.
+
+## AI tools used
+
+- **In the service:** Google Gemini API (Gemini Flash / Flash-Lite models) translates each English rule text into
+  the rule language at compile time. Decisions themselves are made by the deterministic engine, never by the LLM.
+- **To build and test it:** Claude Code (Anthropic) as a coding assistant for code, tests and reviews; Google
+  Antigravity CLI and Gemini to reword test rules for robustness tests.
+
+## Credits
+
+Open-source libraries: FastAPI and Starlette, Pydantic, Uvicorn, HTTPX, python-dotenv, pytest (each under its own
+MIT or BSD licence). Problem statement, rule language and Night 0 data: RUET CSE Fest 2K27 organisers.
