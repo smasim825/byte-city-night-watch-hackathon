@@ -7,6 +7,7 @@ collects response `facts` for all built-in facts and f.* features read by enable
 
 from __future__ import annotations
 
+import json
 import unicodedata
 from dataclasses import dataclass
 from typing import Any
@@ -39,6 +40,13 @@ def _strict_equal(a: Any, b: Any) -> bool:
 
 def _normalize_text(s: str) -> str:
     return unicodedata.normalize("NFC", s).lower()
+
+
+def _fmt_fact(value: Any) -> str:
+    """Render a fact the way JSON would, without quoting plain strings."""
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False)
 
 
 def collect_referenced_facts(condition: dict[str, Any], out: list[str]) -> None:
@@ -184,7 +192,7 @@ def evaluate_ruleset(
     should_freeze = (final_decision == "DECLINE") and matched_decline_freeze
 
     # 4. Build faithful human-readable explanation
-    facts_str = ", ".join(f"{k}={v}" for k, v in reported_facts.items())
+    facts_str = ", ".join(f"{k}={_fmt_fact(v)}" for k, v in reported_facts.items())
     if matched_rules:
         rules_str = ", ".join(matched_rules)
         reasons_str = ", ".join(final_reasons)

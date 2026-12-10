@@ -10,6 +10,7 @@ Handles:
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 from typing import Any, Awaitable, Callable
 
@@ -29,6 +30,8 @@ class SessionSequencer:
     def __init__(self, processor: EventProcessor) -> None:
         self.sessions: dict[str, SessionState] = {}
         self._processor = processor
+        self._session_lock = asyncio.Lock()
+        self._gap_tasks: set[asyncio.Task[None]] = set()
 
     async def handle_event(self, event: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         session_id: str = event["session_id"]
@@ -36,19 +39,22 @@ class SessionSequencer:
         ev_type: str = event["type"]
         payload_canon = canonicalize_payload(event)
 
-        # Create session on first SESSION_START
-        if ev_type == "SESSION_START" and session_id not in self.sessions:
-            cfg = event["config"]
-            session = SessionState(
-                session_id=session_id,
-                night_start=cfg["night_start"],
-                night_end=cfg["night_end"],
-                hold_capacity_per_hour=cfg["hold_capacity_per_hour"],
-                gap_timeout_ms=cfg["gap_timeout_ms"],
-                accounts={acc["account_id"]: acc["balance"] for acc in cfg["accounts"]},
-                account_owner={acc["account_id"]: acc["customer_id"] for acc in cfg["accounts"]},
-            )
-            self.sessions[session_id] = session
+        # Create session on first SESSION_START. A lock so two copies of seq 1
+        # cannot build two ledgers and then overwrite each other.
+        if ev_type == "SESSION_START":
+            async with self._session_lock:
+                if session_id not in self.sessions:
+                    cfg = event["config"]
+                    session = SessionState(
+                        session_id=session_id,
+                        night_start=cfg["night_start"],
+                        night_end=cfg["night_end"],
+                        hold_capacity_per_hour=cfg["hold_capacity_per_hour"],
+                        gap_timeout_ms=cfg["gap_timeout_ms"],
+                        accounts={acc["account_id"]: acc["balance"] for acc in cfg["accounts"]},
+                        account_owner={acc["account_id"]: acc["customer_id"] for acc in cfg["accounts"]},
+                    )
+                    self.sessions[session_id] = session
 
         session = self.sessions[session_id]
         wait_future: asyncio.Future[tuple[int, dict[str, Any]]] | None = None
@@ -58,7 +64,7 @@ class SessionSequencer:
             if seq in session.processed:
                 rec = session.processed[seq]
                 if rec.payload_canonical == payload_canon:
-                    return rec.status_code, rec.response_body
+                    return rec.status_code, copy.deepcopy(rec.response_body)
                 return 409, {"error": "PAYLOAD_MISMATCH"}
 
             # 2. Stale seq check (night has already moved past this seq without it)
@@ -90,9 +96,11 @@ class SessionSequencer:
                 self._ensure_gap_timer(session)
                 wait_future = fut
 
-        # Release lock while waiting for missing seq(s) or gap timeout
+        # Release lock while waiting for missing seq(s) or gap timeout.
+        # Copy on the way out so two waiters cannot mutate one cached body.
         assert wait_future is not None
-        return await asyncio.shield(wait_future)
+        status, body = await asyncio.shield(wait_future)
+        return status, copy.deepcopy(body)
 
     async def _process_and_record(
         self,
@@ -102,13 +110,14 @@ class SessionSequencer:
     ) -> tuple[int, dict[str, Any]]:
         seq: int = event["seq"]
         status, body = await self._processor(session, event)
+        stored = copy.deepcopy(body)
         session.processed[seq] = ProcessedRecord(
             payload_canonical=payload_canon,
             status_code=status,
-            response_body=body,
+            response_body=stored,
         )
         session.next_expected_seq = seq + 1
-        return status, body
+        return status, copy.deepcopy(stored)
 
     async def _drain_ready(self, session: SessionState) -> None:
         """Process all contiguous buffered events starting at session.next_expected_seq."""
@@ -119,31 +128,47 @@ class SessionSequencer:
                 w.future.set_result((status, body))
 
     def _cancel_gap_timer(self, session: SessionState) -> None:
+        # Bump the generation first so a callback that already left call_later
+        # cannot skip a seq that a newer timer is still waiting for.
+        session.gap_generation += 1
         if session.gap_timer_handle is not None:
             session.gap_timer_handle.cancel()
             session.gap_timer_handle = None
 
     def _ensure_gap_timer(self, session: SessionState) -> None:
         if session.gap_timer_handle is None and session.waiting:
+            session.gap_generation += 1
+            gen = session.gap_generation
             loop = asyncio.get_running_loop()
             delay_s = session.gap_timeout_ms / 1000.0
             session.gap_timer_handle = loop.call_later(
                 delay_s,
-                lambda: asyncio.create_task(self._on_gap_timeout(session)),
+                lambda g=gen: self._spawn_gap_timeout(session, g),
             )
+
+    def _spawn_gap_timeout(self, session: SessionState, gen: int) -> None:
+        task = asyncio.create_task(self._on_gap_timeout(session, gen))
+        self._gap_tasks.add(task)
+        task.add_done_callback(self._gap_tasks.discard)
 
     def _reschedule_gap_timer(self, session: SessionState) -> None:
         self._cancel_gap_timer(session)
         if session.waiting:
             self._ensure_gap_timer(session)
 
-    async def _on_gap_timeout(self, session: SessionState) -> None:
-        """Called when gap_timeout_ms expires while waiting for a missing seq."""
+    async def _on_gap_timeout(self, session: SessionState, gen: int) -> None:
+        """Give up missing seqs when gap_timeout_ms expires.
+
+        A stale callback (the missing event arrived, or a newer timer was armed)
+        must not move next_expected_seq.
+        """
         async with session.lock:
+            if gen != session.gap_generation:
+                return
             session.gap_timer_handle = None
             if not session.waiting:
                 return
-            # Give up missing seq(s) up to the smallest buffered seq
+            # Give up every missing seq up to the smallest buffered one.
             next_avail = min(session.waiting.keys())
             if next_avail > session.next_expected_seq:
                 session.next_expected_seq = next_avail

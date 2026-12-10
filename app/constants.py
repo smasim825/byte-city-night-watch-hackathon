@@ -121,9 +121,11 @@ FEATURE_KEYWORDS: frozenset[str] = frozenset({
     "f.tr_max_60m",
 })
 
-ACK_RESPONSE: dict = {
-    "decision": "ACK",
-    "reason_codes": ["NONE"],
-    "matched_rules": [],
-    "actions": [],
-}
+def ack_response() -> dict:
+    """Fresh ACK body. Never share the inner lists between responses."""
+    return {
+        "decision": "ACK",
+        "reason_codes": ["NONE"],
+        "matched_rules": [],
+        "actions": [],
+    }

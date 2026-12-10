@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.constants import ACK_RESPONSE, MONEY_IN_TYPES, MONEY_OUT_TYPES
+from app.constants import MONEY_IN_TYPES, MONEY_OUT_TYPES, ack_response
 from app.models import CompiledRuleset, HoldRecord, SessionState
 from app.rule_compiler import RuleCompilationError, RuleCompiler
 from app.rule_evaluator import evaluate_ruleset
@@ -41,39 +41,48 @@ class BankEngine:
             raw_rules = event["config"]["rules"]
             try:
                 session.ruleset = await self._compiler.compile_ruleset(raw_rules)
-            except RuleCompilationError:
-                # Rule Language §1.8: night exists with config & accounts, no rules (uses default)
+            except (RuleCompilationError, KeyError, TypeError, ValueError):
+                # Rule Language §1.8: night exists with config & accounts, no rules (uses default).
+                # The event still takes its seq (the sequencer records this 422).
+                default = raw_rules.get("default") if isinstance(raw_rules, dict) else None
+                if not isinstance(default, dict):
+                    default = {}
                 session.ruleset = CompiledRuleset(
-                    version=raw_rules.get("version", "failed"),
-                    default_decision=raw_rules["default"]["decision"],
-                    default_reason=raw_rules["default"]["reason"],
+                    version=str(raw_rules.get("version", "failed")) if isinstance(raw_rules, dict) else "failed",
+                    default_decision=default.get("decision", "APPROVE"),
+                    default_reason=default.get("reason", "NONE"),
                     rules=[],
                 )
+                session.history.append(event)
+                session.events_by_seq[seq] = event
                 return 422, {"error": "COMPILATION_FAILED"}
 
             session.history.append(event)
             session.events_by_seq[seq] = event
-            return 200, dict(ACK_RESPONSE)
+            return 200, ack_response()
 
         # 2. RULES_UPDATE
         if ev_type == "RULES_UPDATE":
             raw_rules = event["rules"]
             try:
                 session.ruleset = await self._compiler.compile_ruleset(raw_rules)
-            except RuleCompilationError:
-                # Rule Language §1.8: previous ruleset stays in force
+            except (RuleCompilationError, KeyError, TypeError, ValueError):
+                # Rule Language §1.8: previous ruleset stays in force.
+                # Still a processed event: it takes its seq and is part of history.
+                session.history.append(event)
+                session.events_by_seq[seq] = event
                 return 422, {"error": "COMPILATION_FAILED"}
 
             session.history.append(event)
             session.events_by_seq[seq] = event
-            return 200, dict(ACK_RESPONSE)
+            return 200, ack_response()
 
         # 3. ANALYST_VERDICT
         if ev_type == "ANALYST_VERDICT":
             self._apply_analyst_verdict(session, event)
             session.history.append(event)
             session.events_by_seq[seq] = event
-            return 200, dict(ACK_RESPONSE)
+            return 200, ack_response()
 
         # 4. Money-in events (Step 1 of pipeline)
         if ev_type in MONEY_IN_TYPES:
@@ -105,7 +114,7 @@ class BankEngine:
         #    BENEFICIARY_ADD, SESSION_END)
         session.history.append(event)
         session.events_by_seq[seq] = event
-        return 200, dict(ACK_RESPONSE)
+        return 200, ack_response()
 
     def _process_money_out(
         self,

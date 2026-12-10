@@ -22,6 +22,7 @@ from app.constants import (
     VALID_FRAUD_REASONS,
 )
 from app.models import CompiledRule, CompiledRuleset
+from app.rule_parser import RuleParseError, compile_english_rule
 
 VALID_OPS = frozenset({"eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in", "contains_any", "is_missing"})
 
@@ -304,27 +305,42 @@ class RuleCompiler:
         if text in self._cache:
             return self._cache[text]
 
-        # 1. Try LLM first if configured (handles arbitrary phrasing cleanly)
+        # 1. Fast 0ms deterministic parser (Rule Language §1.7 + full Keyword Table)
+        try:
+            parsed = compile_english_rule(text)
+            validated = _validate_compiled_dict(parsed)
+            self._cache[text] = validated
+            return validated
+        except (RuleParseError, RuleCompilationError):
+            pass
+
+        # 2. LLM fallback with 1 fast retry for any unexpected phrasing
+        llm_fn = None
         if self._provider == "gemini" and self._gemini_key:
-            result = await self._call_gemini(text)
-            validated = _validate_compiled_dict(result)
-            self._cache[text] = validated
-            return validated
+            llm_fn = self._call_gemini
+        elif self._provider == "openai" and self._openai_key:
+            llm_fn = self._call_openai
 
-        if self._provider == "openai" and self._openai_key:
-            result = await self._call_openai(text)
-            validated = _validate_compiled_dict(result)
-            self._cache[text] = validated
-            return validated
+        if llm_fn is not None:
+            last_err: Exception | None = None
+            for _attempt in range(2):
+                try:
+                    result = await llm_fn(text)
+                    validated = _validate_compiled_dict(result)
+                    self._cache[text] = validated
+                    return validated
+                except Exception as exc:  # noqa: BLE001
+                    last_err = exc
+            raise RuleCompilationError(f"LLM compilation failed after retry: {last_err}")
 
-        # 2. Offline deterministic fallback (no API key configured)
+        # 3. Secondary simple deterministic fallback
         det = _deterministic_compile_rule(text)
         if det is not None:
             self._cache[text] = det
             return det
 
         raise RuleCompilationError(
-            "No LLM API key configured and rule text did not match deterministic fallback."
+            "Rule text could not be parsed deterministically and no LLM API key is configured."
         )
 
     async def _call_gemini(self, text: str) -> dict[str, Any]:
@@ -342,7 +358,8 @@ class RuleCompiler:
                 "responseMimeType": "application/json",
             },
         }
-        async with httpx.AsyncClient(timeout=self._timeout) as client:
+        per_attempt_timeout = min(self._timeout, 3.0)
+        async with httpx.AsyncClient(timeout=per_attempt_timeout) as client:
             resp = await client.post(url, json=payload)
             if resp.status_code != 200:
                 raise RuleCompilationError(f"Gemini API error {resp.status_code}: {resp.text}")
@@ -364,7 +381,8 @@ class RuleCompiler:
                 {"role": "user", "content": text},
             ],
         }
-        async with httpx.AsyncClient(timeout=self._timeout) as client:
+        per_attempt_timeout = min(self._timeout, 3.0)
+        async with httpx.AsyncClient(timeout=per_attempt_timeout) as client:
             resp = await client.post(url, headers=headers, json=payload)
             if resp.status_code != 200:
                 raise RuleCompilationError(f"OpenAI API error {resp.status_code}: {resp.text}")

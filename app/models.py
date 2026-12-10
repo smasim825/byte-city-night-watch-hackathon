@@ -94,4 +94,5 @@ class SessionState:
     processed: dict[int, ProcessedRecord] = field(default_factory=dict)
     waiting: dict[int, WaitingEvent] = field(default_factory=dict)
     gap_timer_handle: asyncio.TimerHandle | None = None
+    gap_generation: int = 0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
