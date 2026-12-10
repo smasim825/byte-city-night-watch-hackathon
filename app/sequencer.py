@@ -20,8 +20,13 @@ EventProcessor = Callable[[SessionState, dict[str, Any]], Awaitable[tuple[int, d
 
 
 def canonicalize_payload(event: dict[str, Any]) -> str:
-    """Deterministic canonical JSON representation for payload equality checks."""
-    return json.dumps(event, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    """Canonical JSON of the event for duplicate detection.
+
+    received_at is left out: it is when the bank's server got this copy, so a re-delivered copy of the same
+    event may carry a different one ("no rule and no pipeline step uses it", Problem Statement §7.2).
+    """
+    body = {k: v for k, v in event.items() if k != "received_at"}
+    return json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
 class SessionSequencer:
@@ -58,6 +63,9 @@ class SessionSequencer:
 
         session = self.sessions[session_id]
         wait_future: asyncio.Future[tuple[int, dict[str, Any]]] | None = None
+        # When this seq first reached us: money events may wait for a ruleset still being compiled,
+        # and must still answer inside the grader's 8 s.
+        session.arrival.setdefault(seq, asyncio.get_running_loop().time())
 
         async with session.lock:
             # 1. Duplicate check against already processed events

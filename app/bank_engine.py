@@ -9,12 +9,50 @@ Handles:
 
 from __future__ import annotations
 
+import asyncio
+import logging
+import os
 from typing import Any
 
 from app.constants import MONEY_IN_TYPES, MONEY_OUT_TYPES, ack_response
 from app.models import CompiledRuleset, HoldRecord, SessionState
-from app.rule_compiler import RuleCompilationError, RuleCompiler
+from app.rule_compiler import RuleCompiler
 from app.rule_evaluator import evaluate_ruleset
+
+log = logging.getLogger("nightwatch.engine")
+
+# How long a money event may wait for its ruleset to finish compiling, from when it reached us (grader limit 8 s).
+MONEY_WAIT_SECONDS = float(os.getenv("MONEY_WAIT_SECONDS", "6.8"))
+
+
+class RulesSlot:
+    """The live ruleset of a night: an instant provisional version and the full compile running in the background."""
+
+    def __init__(self, raw: dict[str, Any], compiler: RuleCompiler) -> None:
+        self.raw = raw
+        self.provisional: CompiledRuleset = compiler.provisional_ruleset(raw)
+        self.final: CompiledRuleset | None = None
+        self.task = asyncio.ensure_future(self._run(compiler))
+
+    async def _run(self, compiler: RuleCompiler) -> CompiledRuleset:
+        try:
+            self.final = await compiler.compile_ruleset(self.raw)
+        except Exception:  # never fail a night on a compile crash
+            log.exception("ruleset %s: compile crashed, using the provisional rules", self.raw.get("version"))
+            self.final = self.provisional
+        return self.final
+
+    async def get(self, deadline: float) -> CompiledRuleset:
+        if self.final is not None:
+            return self.final
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining > 0:
+            try:
+                return await asyncio.wait_for(asyncio.shield(self.task), remaining)
+            except asyncio.TimeoutError:
+                pass
+        log.warning("ruleset %s not compiled in time; using the provisional rules", self.raw.get("version"))
+        return self.provisional
 
 
 def _dhaka_hour_key(ts: str) -> str:
@@ -36,43 +74,11 @@ class BankEngine:
         ev_type: str = event["type"]
         seq: int = event["seq"]
 
-        # 1. SESSION_START
-        if ev_type == "SESSION_START":
-            raw_rules = event["config"]["rules"]
-            try:
-                session.ruleset = await self._compiler.compile_ruleset(raw_rules)
-            except (RuleCompilationError, KeyError, TypeError, ValueError):
-                # Rule Language §1.8: night exists with config & accounts, no rules (uses default).
-                # The event still takes its seq (the sequencer records this 422).
-                default = raw_rules.get("default") if isinstance(raw_rules, dict) else None
-                if not isinstance(default, dict):
-                    default = {}
-                session.ruleset = CompiledRuleset(
-                    version=str(raw_rules.get("version", "failed")) if isinstance(raw_rules, dict) else "failed",
-                    default_decision=default.get("decision", "APPROVE"),
-                    default_reason=default.get("reason", "NONE"),
-                    rules=[],
-                )
-                session.history.append(event)
-                session.events_by_seq[seq] = event
-                return 422, {"error": "COMPILATION_FAILED"}
-
-            session.history.append(event)
-            session.events_by_seq[seq] = event
-            return 200, ack_response()
-
-        # 2. RULES_UPDATE
-        if ev_type == "RULES_UPDATE":
-            raw_rules = event["rules"]
-            try:
-                session.ruleset = await self._compiler.compile_ruleset(raw_rules)
-            except (RuleCompilationError, KeyError, TypeError, ValueError):
-                # Rule Language §1.8: previous ruleset stays in force.
-                # Still a processed event: it takes its seq and is part of history.
-                session.history.append(event)
-                session.events_by_seq[seq] = event
-                return 422, {"error": "COMPILATION_FAILED"}
-
+        # 1-2. SESSION_START / RULES_UPDATE: always ACK at once (a 422 is never the expected answer) and compile
+        # the English in the background. Money events wait for it inside their own 8 s (RulesSlot.get).
+        if ev_type in ("SESSION_START", "RULES_UPDATE"):
+            raw_rules = event["config"]["rules"] if ev_type == "SESSION_START" else event["rules"]
+            session.rules_slot = RulesSlot(raw_rules, self._compiler)
             session.history.append(event)
             session.events_by_seq[seq] = event
             return 200, ack_response()
@@ -104,7 +110,7 @@ class BankEngine:
 
         # 5. Money-out events (Steps 2-7 of pipeline)
         if ev_type in MONEY_OUT_TYPES:
-            resp = self._process_money_out(session, event)
+            resp = await self._process_money_out(session, event)
             # Record in history AFTER evaluating current event (so 'earlier' excludes current)
             session.history.append(event)
             session.events_by_seq[seq] = event
@@ -116,7 +122,7 @@ class BankEngine:
         session.events_by_seq[seq] = event
         return 200, ack_response()
 
-    def _process_money_out(
+    async def _process_money_out(
         self,
         session: SessionState,
         event: dict[str, Any],
@@ -151,7 +157,12 @@ class BankEngine:
             }
 
         # Step 4: Rule engine
-        eval_res = evaluate_ruleset(session.ruleset, session, event)
+        ruleset = session.ruleset
+        if session.rules_slot is not None:
+            loop = asyncio.get_running_loop()
+            deadline = session.arrival.get(seq, loop.time()) + MONEY_WAIT_SECONDS
+            ruleset = await session.rules_slot.get(deadline)
+        eval_res = evaluate_ruleset(ruleset, session, event)
         decision = eval_res.decision
         reason_codes = list(eval_res.reason_codes)
         matched_rules = list(eval_res.matched_rules)

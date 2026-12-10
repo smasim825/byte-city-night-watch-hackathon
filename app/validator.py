@@ -164,6 +164,9 @@ def validate_event(
         return _err(400, "UNKNOWN_TYPE")
     if not _is_valid_ts(event["ts"]) or not _is_valid_ts(event["received_at"]):
         return _err(400, "INVALID_FIELD")
+    # received_at is "never earlier than ts" (Problem Statement §7.2): earlier is an impossible value.
+    if datetime.fromisoformat(event["received_at"]) < datetime.fromisoformat(event["ts"]):
+        return _err(400, "INVALID_FIELD")
 
     ev_type: str = event["type"]
     session_id: str = event["session_id"]
@@ -356,6 +359,10 @@ def validate_event(
         session = sessions[session_id]
         if event["account_id"] not in session.accounts:
             return _err(400, "UNKNOWN_ACCOUNT")
+        # account_id is "always the account of the event's customer" (§7.4): anything else is impossible.
+        owner = session.account_owner.get(event["account_id"])
+        if owner is not None and owner != event["customer"]["id"]:
+            return _err(400, "INVALID_FIELD")
         if ev_type == "TRANSFER" and event["rail"] == "INTERNAL":
             cp_acc = event["counterparty"]["account_id"]
             if cp_acc not in session.accounts:

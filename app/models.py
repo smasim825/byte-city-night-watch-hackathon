@@ -95,4 +95,6 @@ class SessionState:
     waiting: dict[int, WaitingEvent] = field(default_factory=dict)
     gap_timer_handle: asyncio.TimerHandle | None = None
     gap_generation: int = 0
+    arrival: dict[int, float] = field(default_factory=dict)  # seq -> loop time of first arrival
+    rules_slot: Any = None  # app.bank_engine.RulesSlot of the live ruleset
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)

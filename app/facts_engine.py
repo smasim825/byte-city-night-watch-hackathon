@@ -14,6 +14,7 @@ from typing import Any
 
 from app.constants import BUILTIN_FACTS, FEATURE_KEYWORDS, MONEY_OUT_TYPES
 from app.models import SessionState
+from app.schema import event_fact, field
 
 _OUTGOING_TYPES = frozenset({"TRANSFER", "MFS_CASHOUT", "CARD_TXN", "BILL_PAY"})
 
@@ -23,30 +24,14 @@ def _parse_ts(ts_str: str) -> datetime:
 
 
 def get_event_field(event: dict[str, Any], dotted_path: str) -> Any:
-    """Resolve event.<path> without addressing list elements. Returns None if missing."""
-    if not dotted_path.startswith("event."):
-        return None
-    parts = dotted_path.split(".")[1:]
-    cur: Any = event
-    for part in parts:
-        if not isinstance(cur, dict) or part not in cur:
-            return None
-        cur = cur[part]
-        if cur is None:
-            return None
-    return cur
+    """Resolve an event.<path> keyword. Missing (None) unless the keyword table defines it AND the field belongs
+    to this event type's schema: unlisted extra fields are ignored (Problem Statement §7.2)."""
+    return event_fact(event, dotted_path)
 
 
 def _key_value(event: dict[str, Any], key_path: str) -> Any:
-    """Extract a grouping key value from an event (e.g. 'account_id', 'customer.id')."""
-    cur: Any = event
-    for part in key_path.split("."):
-        if not isinstance(cur, dict) or part not in cur:
-            return None
-        cur = cur[part]
-        if cur is None:
-            return None
-    return cur
+    """A schema field of the event (e.g. 'account_id', 'customer.id'); None if absent, null or not in schema."""
+    return field(event, key_path)
 
 
 def _same_typed_value(a: Any, b: Any) -> bool:
@@ -79,8 +64,7 @@ def compute_builtin_fact(
     if fact_name == "account.balance":
         if not is_money_out:
             return None
-        acc_id = event.get("account_id")
-        return session.accounts.get(acc_id)
+        return session.accounts.get(field(event, "account_id"))
 
     if fact_name == "txn.hour":
         if not is_money_out:
@@ -88,17 +72,18 @@ def compute_builtin_fact(
         return _parse_ts(event["ts"]).hour
 
     if fact_name == "txn.geo_is_home":
-        if not is_money_out or "geo" not in event or event["geo"] is None:
+        geo = field(event, "geo")  # only transfers and MFS cash-outs carry a geo
+        if not is_money_out or geo is None:
             return None
         home_geo = _key_value(event, "customer.home_geo")
         if home_geo is None:
             return None
-        return event["geo"] == home_geo
+        return geo == home_geo
 
     if fact_name == "txn.amount_pct_of_monthly_avg":
         if not is_money_out:
             return None
-        amount = event.get("amount")
+        amount = field(event, "amount")
         avg = _key_value(event, "customer.avg_monthly_out")
         if amount is None or avg is None:
             return None
@@ -204,10 +189,15 @@ def _distinct_count(events: list[dict[str, Any]], field_path: str) -> int:
     return len(seen)
 
 
+def _is_amount(ev: dict[str, Any]) -> bool:
+    amt = field(ev, "amount")
+    return isinstance(amt, int) and not isinstance(amt, bool)
+
+
 def _sum_amount(events: list[dict[str, Any]]) -> int:
     total = 0
     for ev in events:
-        amt = ev.get("amount")
+        amt = field(ev, "amount")
         if isinstance(amt, int) and not isinstance(amt, bool):
             total += amt
     return total
@@ -215,9 +205,9 @@ def _sum_amount(events: list[dict[str, Any]]) -> int:
 
 def _max_amount(events: list[dict[str, Any]]) -> int | None:
     vals = [
-        ev["amount"]
+        field(ev, "amount")
         for ev in events
-        if "amount" in ev and isinstance(ev["amount"], int) and not isinstance(ev["amount"], bool)
+        if isinstance(field(ev, "amount"), int) and not isinstance(field(ev, "amount"), bool)
     ]
     return max(vals) if vals else None
 
@@ -308,7 +298,7 @@ def compute_feature(
         ok, evs = _matching_events(
             session, event, event_types=frozenset({"CARD_TXN"}),
             key_path="card_id", window_mins=10, include_current=False,
-            extra_filter=lambda e: isinstance(e.get("amount"), int) and not isinstance(e.get("amount"), bool) and e["amount"] <= 100,
+            extra_filter=lambda e: _is_amount(e) and field(e, "amount") <= 100,
         )
         return len(evs) if ok else None
 
@@ -330,7 +320,7 @@ def compute_feature(
         ok, evs = _matching_events(
             session, event, event_types=frozenset({"TRANSFER", "MFS_CASHOUT"}),
             key_path="device_id", window_mins=60, include_current=False,
-            extra_filter=lambda e: isinstance(e.get("amount"), int) and not isinstance(e.get("amount"), bool) and e["amount"] >= 10000,
+            extra_filter=lambda e: _is_amount(e) and field(e, "amount") >= 10000,
         )
         return len(evs) if ok else None
 
@@ -338,7 +328,7 @@ def compute_feature(
         ok, evs = _matching_events(
             session, event, event_types=frozenset({"LOGIN"}),
             key_path="device_id", window_mins=30, include_current=False,
-            extra_filter=lambda e: e.get("success") is False,
+            extra_filter=lambda e: field(e, "success") is False,
         )
         return len(evs) if ok else None
 
@@ -353,7 +343,7 @@ def compute_feature(
         ok, evs = _matching_events(
             session, event, event_types=frozenset({"LOGIN"}),
             key_path="customer.id", window_mins=failed_login_windows[feature_name], include_current=False,
-            extra_filter=lambda e: e.get("success") is False,
+            extra_filter=lambda e: field(e, "success") is False,
         )
         return len(evs) if ok else None
 
@@ -443,28 +433,28 @@ def compute_feature(
             session, event, event_types=frozenset({"TRANSFER"}),
             key_path="account_id", window_mins=None, include_current=False,
         )
-        return evs[-1].get("memo") if (ok and evs) else None
+        return field(evs[-1], "memo") if (ok and evs) else None
 
     if feature_name == "f.last_out_memo":
         ok, evs = _matching_events(
             session, event, event_types=frozenset({"TRANSFER", "MFS_CASHOUT"}),
             key_path="account_id", window_mins=None, include_current=False,
         )
-        return evs[-1].get("memo") if (ok and evs) else None
+        return field(evs[-1], "memo") if (ok and evs) else None
 
     if feature_name == "f.last_reset_method":
         ok, evs = _matching_events(
             session, event, event_types=frozenset({"PASSWORD_RESET"}),
             key_path="customer.id", window_mins=None, include_current=False,
         )
-        return evs[-1].get("method") if (ok and evs) else None
+        return field(evs[-1], "method") if (ok and evs) else None
 
     if feature_name == "f.new_device":
         ok, evs = _matching_events(
             session, event, event_types=frozenset({"DEVICE_CHANGE"}),
             key_path="customer.id", window_mins=None, include_current=False,
         )
-        return evs[-1].get("new_device_id") if (ok and evs) else None
+        return field(evs[-1], "new_device_id") if (ok and evs) else None
 
     # --- Mins since ---
     if feature_name == "f.mins_since_device_change":
@@ -478,7 +468,7 @@ def compute_feature(
         ok, evs = _matching_events(
             session, event, event_types=frozenset({"LOGIN"}),
             key_path="customer.id", window_mins=None, include_current=False,
-            extra_filter=lambda e: e.get("success") is False,
+            extra_filter=lambda e: field(e, "success") is False,
         )
         return _mins_since(_parse_ts(evs[-1]["ts"]), cur_ts) if (ok and evs) else None
 
@@ -486,7 +476,7 @@ def compute_feature(
         ok, evs = _matching_events(
             session, event, event_types=frozenset({"LOGIN"}),
             key_path="customer.id", window_mins=None, include_current=False,
-            extra_filter=lambda e: e.get("success") is True,
+            extra_filter=lambda e: field(e, "success") is True,
         )
         return _mins_since(_parse_ts(evs[-1]["ts"]), cur_ts) if (ok and evs) else None
 
