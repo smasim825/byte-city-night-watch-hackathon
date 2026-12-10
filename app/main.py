@@ -50,12 +50,24 @@ async def _keep_awake() -> None:
                 log.warning("keep-awake ping failed: %s", type(exc).__name__)
 
 
+async def _measure_loop_lag() -> None:
+    """Every 50 ms: how late the loop woke us up. Kept as a decaying maximum in sequencer.loop_lag."""
+    loop = asyncio.get_running_loop()
+    while True:
+        t = loop.time()
+        await asyncio.sleep(0.05)
+        lag = max(0.0, loop.time() - t - 0.05)
+        sequencer.loop_lag = max(lag, sequencer.loop_lag * 0.9)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    lag_task = asyncio.create_task(_measure_loop_lag())
     task = asyncio.create_task(_keep_awake())
     log.info("Night Watch up: %d Gemini key(s), models %s", len(compiler.llm.keys), compiler.llm.models)
     yield
     task.cancel()
+    lag_task.cancel()
 
 
 app = FastAPI(title="Night Watch - Byte City Bank Rule Engine", version="2.0.0", lifespan=lifespan)

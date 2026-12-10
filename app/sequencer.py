@@ -44,6 +44,9 @@ class SessionSequencer:
         # Requests inside /decide that have not reached their session yet (main.py keeps this count).
         # Under load they can lag; a gap is not given up while they may still carry the missing seq.
         self.intake = 0
+        # How far the event loop runs behind (decaying max, main.py measures it). A busy loop means requests that
+        # were already sent can still be waiting to be read, so a gap is given up later (see _on_gap_timeout).
+        self.loop_lag = 0.0
 
     async def handle_event(self, event: dict[str, Any], arrived_at: float | None = None) -> tuple[int, dict[str, Any]]:
         session_id: str = event["session_id"]
@@ -201,13 +204,16 @@ class SessionSequencer:
             loop = asyncio.get_running_loop()
             missing = range(session.next_expected_seq, next_avail)
             first = min(session.arrival.get(s, loop.time()) for s in session.waiting)
-            hard_due = first + session.gap_timeout_ms / 1000.0 + 1.5
+            # Under load wait at most 2.5 s more: a real late copy comes >= 4 s after the give-up (Problem
+            # Statement 6.2), and every held answer still comes well inside 8 s.
+            hard_due = first + session.gap_timeout_ms / 1000.0 + 2.5
             # A missing seq that already reached us is only queued behind the lock: never give it up (when it is
             # processed or held back, the timer is armed again). No polling: that costs CPU exactly under load.
             if any(s in session.arrival for s in missing):
                 return
-            # Requests still being read in may carry it: one more wait, to at most 1.5 s past the normal timeout.
-            if self.intake > 0 and loop.time() < hard_due - 0.05:
+            # Server busy (requests still being read in, or the loop lagging): one more wait, to at most 2.5 s past the timeout.
+            busy = self.intake > 0 or self.loop_lag > 0.05
+            if busy and loop.time() < hard_due - 0.05:
                 session.gap_timer_handle = loop.call_later(hard_due - loop.time(),
                                                            lambda g=gen: self._spawn_gap_timeout(session, g))
                 return
