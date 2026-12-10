@@ -222,6 +222,14 @@ async def main():
     load_dotenv(ROOT / ".env")
     show = "--show" in sys.argv
     corpus = N.rule_corpus() + EXTRA
+    if "--hard" in sys.argv:  # only the second-wave trap rules (tests/nw/hard_nights.py)
+        from hard_nights import hard_nights
+        seen = {}
+        for n in hard_nights():
+            for rs in n.truth.values():
+                for r in rs["rules"]:
+                    seen.setdefault(r["text"], r)
+        corpus = list(seen.values())
     if "--base-url" in sys.argv:
         base = sys.argv[sys.argv.index("--base-url") + 1]
         token = (ROOT.parent / ".debug_token").read_text().strip()

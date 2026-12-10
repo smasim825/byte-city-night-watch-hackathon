@@ -798,8 +798,9 @@ def assumption():
 
 
 def all_nights():
+    from hard_nights import hard_nights  # second wave: judge-style traps
     return [night0(), ledger(), capacity(), engine(), update(), features(), ooo(), rush(), iso_a(), iso_b(),
-            validation(), assumption()]
+            validation(), assumption()] + hard_nights()
 
 
 def rule_corpus():

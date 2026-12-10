@@ -46,12 +46,22 @@ def canon(x):
     return json.dumps(x, sort_keys=True, ensure_ascii=False)
 
 
+def _reorder(x):
+    """Same JSON value, keys in reverse order (a re-serialized duplicate)."""
+    if isinstance(x, dict):
+        return {k: _reorder(x[k]) for k in reversed(list(x))}
+    if isinstance(x, list):
+        return [_reorder(v) for v in x]
+    return x
+
+
 class Report:
     def __init__(self):
         self.checks = []   # (night, dim, label, ok, got, exp)
         self.soft = []     # ambiguous cases, not counted
         self.warn = []
         self.slow = {}
+        self.extra_facts = {}
 
     def add(self, night, dim, label, ok, got=None, exp=None):
         self.checks.append((night, dim, label, bool(ok), got, exp))
@@ -114,6 +124,9 @@ def check_response(rep, night, dim, label, ev, got, exp):
     elif gb.get("balance_after") is not None:
         rep.add(name, dim, f"{label}: balance_after must be absent or null", False, gb.get("balance_after"), None)
     gfacts = gb.get("facts") if isinstance(gb.get("facts"), dict) else {}
+    extra = sorted(k for k in gfacts if k in KEYWORDS and k not in (eb.get("facts") or {}))
+    if extra:
+        rep.extra_facts.setdefault(name, set()).update(extra)
     for k, v in (eb.get("facts") or {}).items():
         if k not in KEYWORDS:
             continue
@@ -182,9 +195,47 @@ async def play(night, client, tag, rep, seed):
                 check_response(rep, night, dim, f"{lab(q)} [{k}]", night.events[q], got, exp[q])
         elif k == "dup":
             q = w["seq"]
-            got = await post(client, E(q))
-            rep.add(night.name, "Idempotency", f"{lab(q)}: duplicate repeats the first answer",
+            e = E(q)
+            e.update(w.get("patch", {}))
+            got = await post(client, e)
+            label = f"{lab(q)}: {w.get('label', 'duplicate repeats the first answer')}"
+            same = canon(got[:2]) == canon(first[q][:2])
+            if w.get("soft"):
+                rep.soft.append((night.name, label, f"{got[0]}", f"{first[q][0]} (same answer)", same))
+            else:
+                rep.add(night.name, "Idempotency", label, same, got[:2], first[q][:2])
+        elif k == "dup_raw":
+            q = w["seq"]
+            raw = json.dumps(_reorder(E(q)), ensure_ascii=True, indent=3).encode("utf-8")
+            got = await post(client, raw=raw)
+            rep.add(night.name, "Idempotency", f"{lab(q)}: duplicate with other key order and spacing",
                     canon(got[:2]) == canon(first[q][:2]), got[:2], first[q][:2])
+        elif k == "wave":
+            async def item(i, it):
+                await asyncio.sleep(i * 0.15)
+                if "q" in it:
+                    return it, await post(client, E(it["q"]))
+                if "mismatch" in it:
+                    e = E(it["mismatch"])
+                    e.update(it["patch"])
+                    return it, await post(client, e)
+                e = copy.deepcopy(it["bad"])
+                e["session_id"] = sid
+                return it, await post(client, e)
+
+            results = await asyncio.gather(*[item(i, it) for i, it in enumerate(w["items"])])
+            for it, got in results:
+                if "q" in it:
+                    q = it["q"]
+                    first.setdefault(q, got)
+                    check_response(rep, night, "Out-of-order handling", f"{lab(q)} [wave]", night.events[q], got,
+                                   exp[q])
+                elif "mismatch" in it:
+                    check_error(rep, night, "Idempotency",
+                                f"{lab(it['mismatch'])} other payload while the seq is held back", got, 409,
+                                "PAYLOAD_MISMATCH")
+                else:
+                    check_error(rep, night, "Validation", it["label"], got, it["status"], it["error"])
         elif k == "drop":
             continue
         elif k == "late":
@@ -201,8 +252,8 @@ async def play(night, client, tag, rep, seed):
                         "PAYLOAD_MISMATCH")
         elif k == "invalid":
             e = copy.deepcopy(w["event"])
-            if e.get("session_id") == night.sid:
-                e["session_id"] = sid
+            if isinstance(e.get("session_id"), str) and e["session_id"].startswith(night.sid):
+                e["session_id"] = sid + e["session_id"][len(night.sid):]
             got = await post(client, e)
             check_error(rep, night, "Validation", w["label"], got, w["status"], w["error"], w.get("soft", False))
         elif k == "raw":
@@ -284,6 +335,10 @@ def summarize(rep, verbose):
         print("\n=== Cases the PDFs leave open (not counted) ===")
         for night, label, got, exp, same in rep.soft:
             print(f"   {'same' if same else 'DIFF'}  {label}: service {got} | our guess {exp}")
+    if rep.extra_facts:
+        print("\n=== Facts echoed that no enabled rule reads (spec: do not echo; probably not graded) ===")
+        for night, keys in rep.extra_facts.items():
+            print(f"   {night}: {', '.join(sorted(keys))}")
     if rep.warn:
         print(f"\n=== {len(rep.warn)} warnings ===")
         for w in rep.warn if verbose else rep.warn[:10]:
